@@ -46,6 +46,11 @@ export const RecommendationsPage = () => {
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState('all'); // 'all', 'eligible', 'rejected'
   const [submittedSchIds, setSubmittedSchIds] = useState(new Set());
+  const [activeTab, setActiveTab] = useState('grid'); // 'grid' | 'prioritized'
+  const [prioritizedData, setPrioritizedData] = useState(null);
+  const [prioritizedLoading, setPrioritizedLoading] = useState(false);
+  const [priorityFilter, setPriorityFilter] = useState('all'); // 'all' | 'high' | 'medium' | 'low' | 'ineligible'
+  const [expandedFactors, setExpandedFactors] = useState({});
 
   const handleVerifyGoogle = (sch) => {
     if (!sch) return;
@@ -169,6 +174,9 @@ export const RecommendationsPage = () => {
             message: cleanEnglishText(c.message)
           })),
           reasons: (s.reasons || []).map(r => cleanEnglishText(r)),
+          why_recommended: cleanEnglishText(s.why_recommended),
+          why_not_recommended: cleanEnglishText(s.why_not_recommended),
+          student_profile: s.student_profile || null,
           recommendation: cleanEnglishText(s.recommendation)
         }));
         setScholarships(cleaned);
@@ -181,9 +189,24 @@ export const RecommendationsPage = () => {
       });
   };
 
+  const fetchPrioritizedAnalysis = () => {
+    setPrioritizedLoading(true);
+    api.get('/scholarships/prioritized-analysis')
+      .then((res) => {
+        setPrioritizedData(res.data);
+        setPrioritizedLoading(false);
+      })
+      .catch((err) => {
+        console.error('Failed to load prioritized analysis:', err);
+        showToast('Failed to load Acceptance & Effort Calculator.', 'error');
+        setPrioritizedLoading(false);
+      });
+  };
+
   useEffect(() => {
     fetchScholarships();
     fetchApplications();
+    fetchPrioritizedAnalysis();
 
     // Fetch user profile for comparison values
     api.get('/profile')
@@ -554,20 +577,297 @@ export const RecommendationsPage = () => {
       {/* Main Container */}
       <main className="flex-grow w-full max-w-7xl mx-auto px-6 py-8 relative z-10">
         
-        {/* Title */}
-        <div className="mb-8 animate-slide-up flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
+        {/* Title & Mode Toggle */}
+        <div className="mb-8 animate-slide-up flex flex-col lg:flex-row justify-between items-start lg:items-center gap-4">
           <div>
             <h1 className="text-2xl font-black text-slate-900 dark:text-white mb-2">Recommended Scholarships</h1>
             <p className="text-sm text-slate-500 dark:text-slate-400">
               Ranked matches compiled by our Recommendation Agent using your academic and verification logs.
             </p>
           </div>
-          <div className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-500/10 border border-emerald-500/20 text-emerald-600 dark:text-emerald-400 text-xs font-bold uppercase tracking-wider">
-            <Sparkles className="w-3.5 h-3.5" /> AI Engine Active
+          <div className="flex flex-wrap items-center gap-2.5">
+            <div className="inline-flex items-center p-1 rounded-xl bg-slate-200/80 dark:bg-[#0c1322] border border-slate-300 dark:border-slate-800 shadow-sm">
+              <button
+                onClick={() => setActiveTab('grid')}
+                className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5 ${
+                  activeTab === 'grid'
+                    ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                }`}
+              >
+                <Award className="w-3.5 h-3.5" /> Matching Grid
+              </button>
+              <button
+                onClick={() => setActiveTab('prioritized')}
+                className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5 ${
+                  activeTab === 'prioritized'
+                    ? 'bg-gradient-to-r from-indigo-500 to-purple-600 text-white shadow'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                }`}
+              >
+                <TrendingUp className="w-3.5 h-3.5" /> Acceptance & Effort Calculator
+              </button>
+            </div>
+            <div className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-500/10 border border-emerald-500/20 text-emerald-600 dark:text-emerald-400 text-xs font-bold uppercase tracking-wider">
+              <Sparkles className="w-3.5 h-3.5" /> AI Engine Active
+            </div>
           </div>
         </div>
 
-        {loading ? (
+        {activeTab === 'prioritized' ? (
+          prioritizedLoading || !prioritizedData ? (
+            <div className="flex justify-center items-center py-20">
+              <Loader className="w-8 h-8 animate-spin text-indigo-500" />
+            </div>
+          ) : (() => {
+            const pSummary = prioritizedData.summary || {};
+            const allItems = prioritizedData.scholarships || [];
+            const highCount = allItems.filter(s => s.is_eligible && s.priority === 'High Priority').length;
+            const medCount = allItems.filter(s => s.is_eligible && s.priority === 'Medium Priority').length;
+            const lowCount = allItems.filter(s => s.is_eligible && s.priority === 'Low Priority').length;
+            const ineligCount = allItems.filter(s => !s.is_eligible).length;
+
+            const visibleItems = allItems.filter(item => {
+              if (priorityFilter === 'high') return item.is_eligible && item.priority === 'High Priority';
+              if (priorityFilter === 'medium') return item.is_eligible && item.priority === 'Medium Priority';
+              if (priorityFilter === 'low') return item.is_eligible && item.priority === 'Low Priority';
+              if (priorityFilter === 'ineligible') return !item.is_eligible;
+              return true;
+            });
+
+            return (
+              <div className="space-y-8 animate-slide-up">
+                {/* KPI Cards */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                  <div className="bg-white dark:bg-[#0c1322] border border-slate-200 dark:border-slate-800/80 rounded-2xl p-5 shadow-lg">
+                    <span className="text-[10px] font-black uppercase tracking-wider text-slate-500 dark:text-slate-400">Matched Schemes</span>
+                    <div className="text-2xl font-black text-slate-900 dark:text-white mt-1">{pSummary.total_evaluated || allItems.length}</div>
+                    <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                      {pSummary.total_eligible ?? 0} Eligible • {pSummary.total_ineligible ?? 0} Not Eligible
+                    </span>
+                  </div>
+                  <div className="bg-white dark:bg-[#0c1322] border border-slate-200 dark:border-slate-800/80 rounded-2xl p-5 shadow-lg">
+                    <span className="text-[10px] font-black uppercase tracking-wider text-slate-500 dark:text-slate-400">Apply First</span>
+                    <div className="text-2xl font-black text-emerald-500 mt-1">{highCount}</div>
+                    <span className="text-[11px] text-slate-500 dark:text-slate-400">High reward / high odds</span>
+                  </div>
+                  <div className="bg-white dark:bg-[#0c1322] border border-slate-200 dark:border-slate-800/80 rounded-2xl p-5 shadow-lg">
+                    <span className="text-[10px] font-black uppercase tracking-wider text-slate-500 dark:text-slate-400">Top Profile Strength</span>
+                    <div className="text-2xl font-black text-amber-500 mt-1">
+                      {pSummary.top_profile_strength ?? 0} <span className="text-sm font-bold text-slate-400">/ 100</span>
+                    </div>
+                    <span className="text-[11px] text-slate-500 dark:text-slate-400">Max eligible strength score</span>
+                  </div>
+                  <div className="bg-white dark:bg-[#0c1322] border border-slate-200 dark:border-slate-800/80 rounded-2xl p-5 shadow-lg">
+                    <span className="text-[10px] font-black uppercase tracking-wider text-slate-500 dark:text-slate-400">Top Recommended</span>
+                    <div className="text-sm font-black text-slate-900 dark:text-white mt-1 truncate" title={pSummary.best_opportunity}>
+                      {pSummary.best_opportunity || 'N/A'}
+                    </div>
+                    <span className="text-[11px] text-indigo-500 font-semibold">Highest Opportunity Index</span>
+                  </div>
+                </div>
+
+                {/* Filter Header */}
+                <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+                  <div>
+                    <h2 className="text-lg font-black text-slate-900 dark:text-white flex items-center gap-2">
+                      <BarChart3 className="w-5 h-5 text-indigo-500" /> Scholarship Prioritisation Ranking
+                    </h2>
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      Ranked by profile eligibility, statistical acceptance probability, historical selection rate, and application effort.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {[
+                      { id: 'all', label: `All (${allItems.length})` },
+                      { id: 'high', label: `High Priority (${highCount})` },
+                      { id: 'medium', label: `Medium (${medCount})` },
+                      { id: 'low', label: `Low (${lowCount})` },
+                      { id: 'ineligible', label: `Not Recommended (${ineligCount})` },
+                    ].map(tab => (
+                      <button
+                        key={tab.id}
+                        onClick={() => setPriorityFilter(tab.id)}
+                        className={`px-3.5 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer ${
+                          priorityFilter === tab.id
+                            ? (tab.id === 'ineligible' ? 'bg-rose-600 text-white shadow' : 'bg-indigo-600 text-white shadow')
+                            : 'bg-white dark:bg-[#0c1322] text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-800 hover:border-indigo-400'
+                        }`}
+                      >
+                        {tab.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Ranked Cards */}
+                <div className="space-y-5">
+                  {visibleItems.map((item, idx) => {
+                    const isExpanded = !!expandedFactors[item.id];
+                    const matchingGridSch = scholarships.find(s => Number(s.id) === Number(item.id));
+                    const isEligible = !!item.is_eligible;
+                    const notRecReasons = (item.why_not_recommended && item.why_not_recommended.length > 0)
+                      ? item.why_not_recommended
+                      : (item.why_recommended || []).filter(r => r.toLowerCase().includes('not recommended'));
+
+                    return (
+                      <div
+                        key={item.id}
+                        className={`bg-white dark:bg-[#0c1322] border ${
+                          isEligible
+                            ? 'border-slate-200 dark:border-slate-800/80'
+                            : 'border-rose-200 dark:border-rose-900/50 opacity-90'
+                        } rounded-2xl p-6 shadow-xl space-y-5`}
+                      >
+                        <div className="flex flex-col sm:flex-row justify-between items-start gap-3">
+                          <div>
+                            <div className="flex flex-wrap items-center gap-2 mb-2">
+                              <span className="px-2 py-0.5 rounded-md bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 text-[11px] font-black">
+                                #{idx + 1}
+                              </span>
+                              <span className={`px-2.5 py-0.5 rounded-full text-[11px] font-black uppercase tracking-wider ${
+                                !isEligible
+                                  ? 'bg-rose-500/15 text-rose-500 border border-rose-500/30'
+                                  : item.priority === 'High Priority'
+                                    ? 'bg-emerald-500/15 text-emerald-500 border border-emerald-500/30'
+                                    : item.priority === 'Medium Priority'
+                                      ? 'bg-indigo-500/15 text-indigo-400 border border-indigo-500/30'
+                                      : 'bg-slate-500/15 text-slate-400 border border-slate-500/30'
+                              }`}>
+                                {item.priority_action}
+                              </span>
+                              <span className="px-2.5 py-0.5 rounded-full bg-slate-100 dark:bg-slate-800/80 text-slate-600 dark:text-slate-300 text-[11px] font-bold">
+                                {item.effort?.level || 'Low Effort'}
+                              </span>
+                            </div>
+                            <h3 className="text-lg font-black text-slate-900 dark:text-white">{cleanEnglishText(item.scholarship_name)}</h3>
+                            <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                              Provided by <strong className="text-slate-700 dark:text-slate-200">{cleanEnglishText(item.provider)}</strong> • Deadline: {cleanEnglishText(item.deadline)} ({item.deadline_label})
+                            </p>
+                          </div>
+
+                          <div className="text-left sm:text-right shrink-0">
+                            <span className="text-[10px] font-black uppercase tracking-wider text-slate-400 block">Award Value</span>
+                            <div className="text-xl font-black text-emerald-500">{item.amount}</div>
+                          </div>
+                        </div>
+
+                        {/* 4 Metrics */}
+                        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+                          <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-[#111a2e] border border-slate-200/70 dark:border-slate-800/80">
+                            <span className="text-[10px] font-black uppercase tracking-wider text-slate-400 block mb-1">Acceptance Odds</span>
+                            <div className="text-lg font-black text-emerald-500">{item.acceptance_probability}% <span className="text-[11px] font-medium text-slate-400">Probability</span></div>
+                          </div>
+                          <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-[#111a2e] border border-slate-200/70 dark:border-slate-800/80">
+                            <span className="text-[10px] font-black uppercase tracking-wider text-slate-400 block mb-1">Profile Strength</span>
+                            <div className="text-lg font-black text-slate-900 dark:text-white">{item.profile_strength} <span className="text-[11px] font-medium text-slate-400">/ 100</span></div>
+                          </div>
+                          <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-[#111a2e] border border-slate-200/70 dark:border-slate-800/80">
+                            <span className="text-[10px] font-black uppercase tracking-wider text-slate-400 block mb-1">Selection Rate</span>
+                            <div className="text-lg font-black text-sky-500">{item.historical_selection_rate}%</div>
+                            <span className="text-[10px] text-slate-400">{item.competition?.selected ?? 0} Approved / {item.competition?.total_applicants ?? 0} Applicants</span>
+                          </div>
+                          <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-[#111a2e] border border-slate-200/70 dark:border-slate-800/80">
+                            <span className="text-[10px] font-black uppercase tracking-wider text-slate-400 block mb-1">Competition</span>
+                            <div className="text-sm font-black text-slate-900 dark:text-white">{item.competition?.level}</div>
+                            <span className="text-[10px] text-indigo-400">{item.competition?.badge} (~{item.competition?.award_quota ?? 15} grants)</span>
+                          </div>
+                        </div>
+
+                        {/* Dynamic Why Recommended OR Why Not Recommended Box */}
+                        {isEligible ? (
+                          <div className="p-4 rounded-xl bg-emerald-500/5 border border-emerald-500/20 space-y-1.5">
+                            <span className="text-[11px] font-black uppercase tracking-wider text-emerald-500 flex items-center gap-1.5 mb-2">
+                              <Sparkles className="w-3.5 h-3.5" /> Why Recommended (Based on Your Profile)
+                            </span>
+                            {(item.why_recommended || []).slice(0, 4).map((line, i) => (
+                              <div key={i} className="text-xs text-slate-700 dark:text-slate-300 flex items-start gap-2">
+                                <Check className="w-3.5 h-3.5 text-emerald-500 shrink-0 mt-0.5" />
+                                <span>{cleanEnglishText(line)}</span>
+                              </div>
+                            ))}
+                          </div>
+                        ) : (
+                          <div className="p-4 rounded-xl bg-rose-500/5 border border-rose-500/25 space-y-1.5">
+                            <span className="text-[11px] font-black uppercase tracking-wider text-rose-500 flex items-center gap-1.5 mb-2">
+                              <AlertTriangle className="w-3.5 h-3.5" /> Why Not Recommended (Based on Your Profile)
+                            </span>
+                            {notRecReasons.slice(0, 4).map((line, i) => (
+                              <div key={i} className="text-xs text-rose-700 dark:text-rose-300 flex items-start gap-2 font-medium">
+                                <span className="text-rose-500 shrink-0 font-black">✕</span>
+                                <span>{cleanEnglishText(line)}</span>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+
+                        {isExpanded && (
+                          <div className="p-4 rounded-xl bg-slate-50 dark:bg-[#111a2e] border border-slate-200 dark:border-slate-800 grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+                            <div>
+                              <span className="text-slate-400 block text-[10px] font-bold uppercase">Academic</span>
+                              <strong className="text-slate-900 dark:text-white">{item.strength_breakdown?.academic} / 40</strong>
+                            </div>
+                            <div>
+                              <span className="text-slate-400 block text-[10px] font-bold uppercase">Financial Need</span>
+                              <strong className="text-slate-900 dark:text-white">{item.strength_breakdown?.financial} / 25</strong>
+                            </div>
+                            <div>
+                              <span className="text-slate-400 block text-[10px] font-bold uppercase">Documents</span>
+                              <strong className="text-slate-900 dark:text-white">{item.strength_breakdown?.documents} / 20</strong>
+                            </div>
+                            <div>
+                              <span className="text-slate-400 block text-[10px] font-bold uppercase">Profile Score</span>
+                              <strong className="text-slate-900 dark:text-white">{item.strength_breakdown?.completeness} / 15</strong>
+                            </div>
+                          </div>
+                        )}
+
+                        <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
+                          <button
+                            onClick={() => setExpandedFactors(prev => ({ ...prev, [item.id]: !prev[item.id] }))}
+                            className="text-xs font-bold text-slate-500 dark:text-slate-400 hover:text-sky-500 cursor-pointer"
+                          >
+                            {isExpanded ? '▲ Hide Detailed Calculation Factors' : '▼ View Detailed Calculation Factors'}
+                          </button>
+
+                          {!isEligible ? (
+                            <button
+                              onClick={() => navigate('/dashboard/profile')}
+                              className="px-4 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-bold cursor-pointer transition-all"
+                            >
+                              {item.eligibility_status === 'Pending' ? 'Complete Profile to Unlock →' : 'Not Eligible for Your Profile'}
+                            </button>
+                          ) : item.is_already_applied ? (
+                            <button
+                              onClick={() => navigate('/dashboard/applications')}
+                              className="px-4 py-2.5 rounded-xl bg-emerald-600 text-white text-xs font-bold cursor-pointer"
+                            >
+                              Already Applied • Track Status →
+                            </button>
+                          ) : item.is_expired ? (
+                            <button
+                              disabled
+                              className="px-4 py-2.5 rounded-xl bg-rose-500/15 text-rose-400 border border-rose-500/30 text-xs font-bold cursor-not-allowed"
+                            >
+                              Application Closed
+                            </button>
+                          ) : (
+                            <button
+                              onClick={() => handleApplyClick(matchingGridSch || { id: item.id, scholarship_name: item.scholarship_name, provider: item.provider, scholarship_type: item.category })}
+                              className="px-4 py-2.5 rounded-xl bg-gradient-to-r from-emerald-500 to-teal-600 hover:opacity-95 text-white text-xs font-bold shadow-md cursor-pointer transition-all"
+                            >
+                              Select & Start Application →
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            );
+          })()
+        ) : loading ? (
           <div className="flex justify-center items-center py-20">
             <Loader className="w-8 h-8 animate-spin text-sky-500" />
           </div>
@@ -790,7 +1090,7 @@ export const RecommendationsPage = () => {
                       : 'bg-slate-100 dark:bg-[#111a2e] text-slate-700 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-700/50'
                   }`}
                 >
-                  Not Eligible ({rejectedScholarships.length})
+                  Not Recommended ({rejectedScholarships.length})
                 </button>
               </div>
             </div>
@@ -903,9 +1203,9 @@ export const RecommendationsPage = () => {
               {notEligibleMatches.length > 0 && (
                 <div>
                   <h2 className="text-xl font-black text-slate-900 dark:text-white mb-1.5 flex items-center gap-2.5">
-                    <AlertTriangle className="w-5 h-5 text-rose-500" /> Not Eligible Scholarships ({notEligibleMatches.length})
+                    <AlertTriangle className="w-5 h-5 text-rose-500" /> Not Recommended / Not Eligible ({notEligibleMatches.length})
                   </h2>
-                  <p className="text-xs text-slate-500 dark:text-slate-400 mb-6">These scholarships have failed one or more academic/criteria checks.</p>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mb-6">These scholarships did not match one or more criteria based on your current profile data.</p>
                   <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
                     {notEligibleMatches.map((sch) => (
                       <div
@@ -922,7 +1222,7 @@ export const RecommendationsPage = () => {
                                 {sch.match_percentage}% Match
                               </span>
                               <div className="text-[10px] font-black text-rose-500 uppercase tracking-wider mt-0.5">
-                                NOT ELIGIBLE
+                                {sch.status === 'Pending' ? 'PROFILE INCOMPLETE' : 'NOT RECOMMENDED'}
                               </div>
                               <div className="text-xl sm:text-2xl font-black text-slate-900 dark:text-white mt-1 tracking-tight">
                                 {getCardAmount(sch)}
@@ -944,12 +1244,12 @@ export const RecommendationsPage = () => {
                         <div className="space-y-2.5 pt-4 border-t border-slate-100 dark:border-slate-800/60">
                           <button
                             onClick={() => {
-                              console.log("Why Not Eligible clicked for:", sch);
+                              console.log("Why Not Recommended clicked for:", sch);
                               setActiveReasoning(sch);
                             }}
                             className="w-full flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-[#1e293b]/70 dark:hover:bg-[#334155]/80 text-slate-700 dark:text-slate-300 font-bold text-xs border border-slate-200 dark:border-slate-700/40 transition-all cursor-pointer"
                           >
-                            <Info className="w-4 h-4 text-rose-400" /> <span>Why Not Eligible?</span>
+                            <Info className="w-4 h-4 text-rose-400" /> <span>Why Not Recommended?</span>
                           </button>
 
                           <button
@@ -977,83 +1277,156 @@ export const RecommendationsPage = () => {
       </main>
 
       {/* AI Eligibility Report Modal */}
-      {activeReasoning && (
+      {activeReasoning && (() => {
+        const prof = activeReasoning.student_profile || {};
+        const effectiveProfile = {
+          cgpa: prof.cgpa ?? userProfile?.cgpa,
+          income: prof.annual_income ?? userProfile?.annualIncome,
+          category: prof.category || userProfile?.category,
+          gender: prof.gender || userProfile?.gender,
+          state: prof.state || userProfile?.state,
+          degree: prof.degree || userProfile?.degree,
+        };
+        const criteriaList = (activeReasoning.criteria && activeReasoning.criteria.length > 0)
+          ? activeReasoning.criteria
+          : (activeReasoning.reasons || []).map(r => ({
+              message: r,
+              status: (r.startsWith('✓') || r.startsWith('✔') || r.includes('satisfied') || r.includes('matched'))
+                ? 'passed'
+                : (r.startsWith('⚠') || r.startsWith('ℹ') || r.toLowerCase().includes('information required'))
+                  ? 'unknown'
+                  : 'failed'
+            }));
+        const hasMissingInfo = criteriaList.some(c => c.status === 'unknown');
+
+        return (
         <div className="fixed inset-0 bg-slate-900/40 dark:bg-slate-950/80 backdrop-blur-md flex justify-center items-center p-4 sm:p-6 z-50 animate-fade-in">
-          <div className="max-w-md w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-2xl rounded-3xl p-6 sm:p-8 relative z-50 animate-slide-up">
+          <div className="max-w-lg w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-2xl rounded-3xl p-6 sm:p-8 relative z-50 animate-slide-up">
             <h3 className="text-xl font-black text-slate-900 dark:text-white mb-1 flex items-center gap-2">
               <Sparkles className="w-5 h-5 text-sky-500" /> AI Eligibility Report
             </h3>
-            <p className="text-xs text-slate-600 dark:text-slate-400 mb-6 font-mono">
+            <p className="text-xs text-slate-600 dark:text-slate-400 mb-4 font-mono">
               Scholarship: <span className="font-bold text-sky-600 dark:text-sky-400">{activeReasoning.scholarship_name}</span>
             </p>
 
+            {/* User Profile Snapshot */}
+            <div className="p-3 rounded-2xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700/60 mb-4">
+              <span className="text-[10px] font-black uppercase tracking-wider text-slate-500 dark:text-slate-400 block mb-2">
+                Evaluated Using Your Profile
+              </span>
+              <div className="flex flex-wrap gap-1.5 text-[11px] font-bold">
+                <span className="px-2 py-0.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200">
+                  CGPA: {effectiveProfile.cgpa ?? 'Not Set'}
+                </span>
+                <span className="px-2 py-0.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200">
+                  Income: {effectiveProfile.income != null ? `₹${Number(effectiveProfile.income).toLocaleString('en-IN')}` : 'Not Set'}
+                </span>
+                <span className="px-2 py-0.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200">
+                  Category: {effectiveProfile.category || 'Not Set'}
+                </span>
+                <span className="px-2 py-0.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200">
+                  Degree: {effectiveProfile.degree || 'Not Set'}
+                </span>
+                <span className="px-2 py-0.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200">
+                  State: {effectiveProfile.state || 'Not Set'}
+                </span>
+              </div>
+            </div>
+
             {/* Banner block */}
             {activeReasoning.eligible ? (
-              <div className="p-4 rounded-2xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-300 dark:border-emerald-500/30 text-emerald-800 dark:text-emerald-300 mb-6 shadow-sm">
+              <div className="p-4 rounded-2xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-300 dark:border-emerald-500/30 text-emerald-800 dark:text-emerald-300 mb-5 shadow-sm">
                 <h4 className="font-bold text-sm flex items-center gap-2 text-emerald-700 dark:text-emerald-300">
-                  <Check className="w-4 h-4 text-emerald-600 dark:text-emerald-400" /> Eligible Match
+                  <Check className="w-4 h-4 text-emerald-600 dark:text-emerald-400" /> Recommended Match ({activeReasoning.match_percentage}%)
                 </h4>
-                <p className="text-xs mt-1 font-medium text-emerald-600 dark:text-emerald-400/90">You satisfy all mandatory eligibility criteria.</p>
+                <p className="text-xs mt-1 font-medium text-emerald-600 dark:text-emerald-400/90">
+                  {activeReasoning.why_recommended || 'You satisfy all mandatory eligibility criteria.'}
+                </p>
               </div>
             ) : (
-              <div className="p-4 rounded-2xl bg-rose-50 dark:bg-rose-950/40 border border-rose-300 dark:border-rose-500/30 text-rose-800 dark:text-rose-300 mb-6 shadow-sm">
+              <div className="p-4 rounded-2xl bg-rose-50 dark:bg-rose-950/40 border border-rose-300 dark:border-rose-500/30 text-rose-800 dark:text-rose-300 mb-5 shadow-sm">
                 <h4 className="font-bold text-sm flex items-center gap-2 text-rose-700 dark:text-rose-300">
-                  <AlertTriangle className="w-4 h-4 text-rose-600 dark:text-rose-400" /> Not Eligible
+                  <AlertTriangle className="w-4 h-4 text-rose-600 dark:text-rose-400" /> Not Recommended ({activeReasoning.match_percentage}% Match)
                 </h4>
-                <p className="text-xs mt-1 font-medium text-rose-600 dark:text-rose-400/90">Rule constraints failed for this scholarship.</p>
+                <p className="text-xs mt-1 font-medium text-rose-600 dark:text-rose-400/90">
+                  {activeReasoning.why_not_recommended || 'One or more rule constraints or profile details did not match.'}
+                </p>
               </div>
             )}
 
             {/* Criteria List */}
             <div className="mb-6">
               <span className="text-[11px] font-black uppercase tracking-wider text-slate-700 dark:text-slate-300 block mb-3">
-                {activeReasoning.eligible ? 'WHY RECOMMENDED' : 'FAILED CRITERIA'}
+                {activeReasoning.eligible ? 'WHY RECOMMENDED (PROFILE COMPARISON)' : 'WHY NOT RECOMMENDED (PROFILE COMPARISON)'}
               </span>
-              <div className="space-y-2.5 max-h-[260px] overflow-y-auto pr-1">
-                {(activeReasoning.criteria || (activeReasoning.reasons || []).map(r => ({
-                  message: r,
-                  status: (r.startsWith('✓') || r.startsWith('✔') || r.includes('satisfied') || r.includes('matched')) 
-                    ? 'passed' 
-                    : (r.startsWith('⚠') || r.startsWith('ℹ') || r.toLowerCase().includes('information required')) 
-                      ? 'unknown' 
-                      : 'failed'
-                }))).map((item, idx) => {
+              <div className="space-y-2.5 max-h-[250px] overflow-y-auto pr-1">
+                {criteriaList.map((item, idx) => {
                   const isPassed = item.status === 'passed' || item.message.startsWith('✓') || item.message.startsWith('✔');
                   const isUnknown = item.status === 'unknown' || item.message.startsWith('⚠') || item.message.startsWith('ℹ');
-                  
+
                   return (
                     <div key={idx} className={`p-3 rounded-xl text-xs font-semibold leading-relaxed shadow-sm ${
-                      isPassed 
-                        ? 'bg-emerald-50/90 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800/40 text-emerald-900 dark:text-emerald-200' 
+                      isPassed
+                        ? 'bg-emerald-50/90 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800/40 text-emerald-900 dark:text-emerald-200'
                         : isUnknown
                           ? 'bg-amber-50/90 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/40 text-amber-900 dark:text-amber-200'
                           : 'bg-rose-50/90 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800/40 text-rose-900 dark:text-rose-200'
                     } flex items-start gap-2.5`}>
                       <span className={`mt-0.5 shrink-0 font-bold ${
-                        isPassed 
-                          ? 'text-emerald-600 dark:text-emerald-400' 
+                        isPassed
+                          ? 'text-emerald-600 dark:text-emerald-400'
                           : isUnknown
                             ? 'text-amber-600 dark:text-amber-400'
                             : 'text-rose-600 dark:text-rose-400'
                       }`}>
                         {isPassed ? '✓' : isUnknown ? '⚠' : '❌'}
                       </span>
-                      <span>{item.message.replace(/[✔✓❌⚠ℹ]/g, '').trim()}</span>
+                      <div className="flex-1">
+                        <span>{item.message.replace(/[✔✓❌⚠ℹ]/g, '').trim()}</span>
+                        {(item.required_value || item.student_value) && (
+                          <div className="flex flex-wrap gap-1.5 mt-1.5 text-[10px] font-bold">
+                            {item.required_value && (
+                              <span className="px-2 py-0.5 rounded bg-black/5 dark:bg-white/10">
+                                Required: {cleanEnglishText(item.required_value)}
+                              </span>
+                            )}
+                            {item.student_value && (
+                              <span className="px-2 py-0.5 rounded bg-black/5 dark:bg-white/10">
+                                Yours: {cleanEnglishText(item.student_value)}
+                              </span>
+                            )}
+                          </div>
+                        )}
+                      </div>
                     </div>
                   );
                 })}
               </div>
             </div>
 
-            <button
-              onClick={() => setActiveReasoning(null)}
-              className="w-full py-3 bg-slate-900 hover:bg-slate-800 dark:bg-white dark:hover:bg-slate-100 text-white dark:text-slate-900 font-bold rounded-2xl text-sm shadow-md transition-all cursor-pointer"
-            >
-              Close
-            </button>
+            <div className="flex gap-3">
+              {!activeReasoning.eligible && hasMissingInfo && (
+                <button
+                  onClick={() => {
+                    setActiveReasoning(null);
+                    navigate('/dashboard/profile');
+                  }}
+                  className="flex-1 py-3 bg-gradient-to-r from-sky-500 to-indigo-600 hover:opacity-95 text-white font-bold rounded-2xl text-sm shadow-md transition-all cursor-pointer"
+                >
+                  Update Profile →
+                </button>
+              )}
+              <button
+                onClick={() => setActiveReasoning(null)}
+                className="flex-1 py-3 bg-slate-900 hover:bg-slate-800 dark:bg-white dark:hover:bg-slate-100 text-white dark:text-slate-900 font-bold rounded-2xl text-sm shadow-md transition-all cursor-pointer"
+              >
+                Close
+              </button>
+            </div>
           </div>
         </div>
-      )}
+        );
+      })()}
 
       {/* AI Application Comparison Wizard Modal */}
       {applyingScholarship && (

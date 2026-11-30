@@ -764,6 +764,9 @@ def list_scholarships(current_user: models.User = Depends(get_current_user), db:
             "total_requirements": s.get("total_requirements", len(s.get("criteria", []))),
             "criteria": s.get("criteria", []),
             "reasons": s["reasons"],
+            "why_recommended": s.get("why_recommended", ""),
+            "why_not_recommended": s.get("why_not_recommended", ""),
+            "student_profile": s.get("student_profile"),
             "recommendation": s.get("recommendation") or "High Priority Match"
         })
     return results

@@ -506,11 +506,13 @@ class AcceptanceEffortService:
         profile_strength: float,
         verified_count: int,
         total_required: int,
-        deadline_info: Dict[str, Any]
+        deadline_info: Dict[str, Any],
+        is_eligible: bool = True,
+        eligibility_status: str = "Eligible"
     ) -> Dict[str, Any]:
         """
         Requirement 4 & 5: Effort-to-reward calculation incorporating reward value,
-        missing documents, and deadline urgency. Expired schemes are deprioritized.
+        missing documents, and deadline urgency. Expired or ineligible schemes are deprioritized.
         """
         missing_docs = max(0, total_required - verified_count)
 
@@ -546,6 +548,15 @@ class AcceptanceEffortService:
             priority = "Closed"
             priority_action = "Application Closed"
             badge_color = "rose"
+        elif not is_eligible:
+            priority = "Low Priority"
+            priority_action = (
+                "Complete Profile to Check Eligibility"
+                if eligibility_status == "Pending"
+                else "Not Recommended (Criteria Not Met)"
+            )
+            badge_color = "rose" if eligibility_status != "Pending" else "amber"
+            priority_score = min(priority_score, 25.0)
         elif priority_score >= 50.0 and probability >= 55.0:
             priority = "High Priority"
             priority_action = "Apply First (Top Opportunity)"
@@ -583,10 +594,23 @@ class AcceptanceEffortService:
         app_status: Optional[str] = None
     ) -> List[str]:
         """
-        Requirement 6: Explainable priority reasoning including competition statistics,
-        provider award quotas, missing documents, and deadline urgency.
+        Requirement 6: Explainable priority reasoning including profile-based eligibility
+        (why recommended or why not recommended), competition statistics, missing docs, and deadline urgency.
         """
         insights = []
+        is_eligible = bool(eligibility.get("is_eligible", True))
+        elig_reasons = eligibility.get("reasons") or []
+
+        if not is_eligible:
+            failed_or_pending = [
+                r for r in elig_reasons
+                if "❌" in r or "⚠" in r or "failed" in r.lower() or "not met" in r.lower() or "exceeds" in r.lower() or "mismatch" in r.lower() or "required" in r.lower()
+            ]
+            if not failed_or_pending:
+                failed_or_pending = elig_reasons
+            for reason in failed_or_pending[:3]:
+                clean_r = re.sub(r"[✔✓❌⚠ℹ]", "", str(reason)).strip()
+                insights.append(f"Not Recommended (Your Profile): {clean_r}")
 
         if is_already_applied:
             insights.append(
@@ -609,11 +633,11 @@ class AcceptanceEffortService:
         cgpa_diff = strength_data["student_cgpa"] - strength_data["min_cgpa"]
         if cgpa_diff >= 0:
             insights.append(
-                f"Academic Standing: Your CGPA of {strength_data['student_cgpa']:.2f} exceeds minimum threshold ({strength_data['min_cgpa']:.1f}) by +{cgpa_diff:.2f} pts (Academic Score: {strength_data['academic_score']}/40 pts)."
+                f"Academic Advantage: Your CGPA of {strength_data['student_cgpa']:.2f} exceeds minimum requirement ({strength_data['min_cgpa']:.1f}) by +{cgpa_diff:.2f} pts ({strength_data['academic_score']}/40 pts)."
             )
         else:
             insights.append(
-                f"Academic Threshold: Your CGPA is {strength_data['student_cgpa']:.2f} vs minimum requirement of {strength_data['min_cgpa']:.1f} (Academic Score: {strength_data['academic_score']}/40 pts)."
+                f"Academic Threshold: Your CGPA is {strength_data['student_cgpa']:.2f} vs minimum requirement of {strength_data['min_cgpa']:.1f} ({strength_data['academic_score']}/40 pts)."
             )
 
         f_score = strength_data["financial_score"]
@@ -623,12 +647,21 @@ class AcceptanceEffortService:
 
         if effort_data["missing_docs"] == 0:
             insights.append(
-                "Document Readiness: 100% of required credentials are verified in your student dossier. Ready for automated RPA execution."
+                "Document Readiness: 100% of required credentials are verified in your student dossier. Ready for RPA execution."
             )
         else:
             insights.append(
                 f"Document Friction: {effort_data['missing_docs']} document(s) pending verification. Upload to increase submission readiness."
             )
+
+        if is_eligible:
+            passed_checks = [
+                re.sub(r"[✔✓]", "", str(r)).strip()
+                for r in elig_reasons
+                if "✔" in str(r) or "✓" in str(r) or "satisfied" in str(r).lower()
+            ]
+            if passed_checks:
+                insights.append(f"Profile Criteria Matched: {'; '.join(passed_checks[:2])}.")
 
         insights.append(
             f"Competition Pool: {competition_data['total_applicants']} total applicants ({competition_data['selected_count']} Approved, {competition_data['rejected_count']} Rejected, {competition_data['pending_count']} Pending) competing for ~{competition_data['award_quota']} provider grants."
@@ -661,6 +694,10 @@ class AcceptanceEffortService:
         applied_sch_map = {app.scholarship_id: app.status for app in user_applications}
 
         scholarships = db.query(models.Scholarship).all()
+        from ..agent.matching_agent import ScholarshipMatchingAgent
+        matched_map = {
+            m["id"]: m for m in ScholarshipMatchingAgent(db).match_scholarships(user_id)
+        }
         results = []
 
         for sch in scholarships:
@@ -669,8 +706,25 @@ class AcceptanceEffortService:
             is_already_applied = sch.s_no in applied_sch_map
             app_status = applied_sch_map.get(sch.s_no)
 
-            # Requirement 1: Eligibility check
-            eligibility = cls.calculate_eligibility(profile, sch)
+            # Requirement 1: Full 16-parameter profile eligibility check
+            matched_info = matched_map.get(sch.s_no)
+            if matched_info is not None:
+                is_elig = bool(matched_info.get("eligible", False))
+                elig_reasons = matched_info.get("reasons") or []
+                elig_status = matched_info.get("status", "Eligible" if is_elig else "Rejected")
+                if not is_elig:
+                    prioritized_reasons = [
+                        r for r in elig_reasons
+                        if "❌" in r or "⚠" in r
+                    ] + [r for r in elig_reasons if "❌" not in r and "⚠" not in r]
+                    elig_reasons = prioritized_reasons
+                eligibility = {
+                    "is_eligible": is_elig,
+                    "reasons": elig_reasons,
+                    "status": elig_status,
+                }
+            else:
+                eligibility = cls.calculate_eligibility(profile, sch)
 
             # Requirement 4: Deadline check against current date
             deadline_info = cls.evaluate_deadline_status(sch.deadline or "")
@@ -704,14 +758,16 @@ class AcceptanceEffortService:
             if not eligibility["is_eligible"]:
                 prob = round(max(5.0, prob * 0.4), 1)
 
-            # Requirement 5: Effort & Priority incorporating deadline urgency
+            # Requirement 5: Effort & Priority incorporating deadline urgency & eligibility
             effort = cls.calculate_effort_and_priority(
                 reward_amount=reward_amount,
                 probability=prob,
                 profile_strength=strength["total_strength"],
                 verified_count=strength["verified_count"],
                 total_required=strength["total_required"],
-                deadline_info=deadline_info
+                deadline_info=deadline_info,
+                is_eligible=eligibility["is_eligible"],
+                eligibility_status=eligibility["status"]
             )
 
             # Requirement 6: Detailed explainability
@@ -725,6 +781,18 @@ class AcceptanceEffortService:
                 is_already_applied=is_already_applied,
                 app_status=app_status
             )
+            if not eligibility["is_eligible"]:
+                failed_only = [
+                    re.sub(r"[✔✓❌⚠ℹ]", "", str(r)).strip()
+                    for r in (eligibility.get("reasons") or [])
+                    if "❌" in str(r) or "⚠" in str(r)
+                ]
+                why_not_recommended = failed_only or [
+                    re.sub(r"[✔✓❌⚠ℹ]", "", str(r)).strip()
+                    for r in (eligibility.get("reasons") or [])
+                ]
+            else:
+                why_not_recommended = []
 
             formatted_amount = str(sch.amount) if sch.amount else f"₹{int(reward_amount):,}"
             if not formatted_amount.startswith("₹") and not formatted_amount.startswith("Rs"):
@@ -778,14 +846,17 @@ class AcceptanceEffortService:
                 "priority_action": effort["priority_action"],
                 "priority_score": effort["priority_score"],
                 "badge_color": effort["badge_color"],
-                "why_recommended": insights
+                "why_recommended": insights,
+                "why_not_recommended": why_not_recommended,
+                "eligibility_reasons": eligibility.get("reasons", [])
             })
 
-        # Sorting: Open High Priority first, then other open, then applied, then closed
+        # Sorting: Eligible & Open High Priority first, then medium/low, then applied, then ineligible/closed
         def sort_key(x):
+            ineligible_rank = 0 if x["is_eligible"] else 4
             applied_rank = 2 if x["is_already_applied"] else (3 if x["is_expired"] else 0)
             priority_rank = 0 if x["priority"] == "High Priority" else (1 if x["priority"] == "Medium Priority" else 2)
-            return (applied_rank, priority_rank, -x["priority_score"], -x["acceptance_probability"])
+            return (ineligible_rank, applied_rank, priority_rank, -x["priority_score"], -x["acceptance_probability"])
 
         results.sort(key=sort_key)
 

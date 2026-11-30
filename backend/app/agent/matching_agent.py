@@ -57,6 +57,19 @@ class ScholarshipMatchingAgent:
             or has_marks
         )
 
+        student_profile_snapshot = {
+            "name": (user.fullName if user and user.fullName else "Student"),
+            "cgpa": float(profile.cgpa) if profile and profile.cgpa is not None else None,
+            "tenth_percentage": float(profile.tenthPercentage) if profile and profile.tenthPercentage is not None else None,
+            "twelfth_percentage": float(profile.twelfthPercentage) if profile and profile.twelfthPercentage is not None else None,
+            "annual_income": float(profile.annualIncome) if profile and profile.annualIncome is not None else None,
+            "category": (profile.category or "").strip() if profile else "",
+            "gender": (profile.gender or "").strip() if profile else "",
+            "state": (profile.state or "").strip() if profile else "",
+            "degree": (profile.degree or "").strip() if profile else "",
+            "department": (profile.department or "").strip() if profile else "",
+        }
+
         for s in scholarships:
             reqs = self.db.query(models.ScholarshipRequirement).filter(
                 models.ScholarshipRequirement.scholarship_id == s.s_no
@@ -277,9 +290,13 @@ class ScholarshipMatchingAgent:
                         sval = "Not Provided"
                         msg = f"⚠ Information Required: Academic merit criteria: {rval}"
                     else:
-                        sval = f"CGPA: {profile.cgpa or 'N/A'}, 12th: {profile.twelfthPercentage or 'N/A'}%"
+                        cgpa_part = f"CGPA {profile.cgpa}" if profile.cgpa is not None else None
+                        twelfth_part = f"12th {profile.twelfthPercentage}%" if profile.twelfthPercentage is not None else None
+                        tenth_part = f"10th {profile.tenthPercentage}%" if profile.tenthPercentage is not None else None
+                        marks_summary = ", ".join(p for p in (cgpa_part, twelfth_part, tenth_part) if p) or "Marks Recorded"
+                        sval = marks_summary
                         status = "passed"
-                        msg = f"✔ Academic merit criteria: {rval}"
+                        msg = f"✔ Academic merit satisfied ({marks_summary}) for: {rval}"
                         passed_count += 1
 
                 # 10. School level
@@ -291,26 +308,50 @@ class ScholarshipMatchingAgent:
 
                 # 11. Degree level
                 elif rtype == "degree":
-                    allowed = [d.strip().lower() for d in rval.split(",")]
+                    allowed = [d.strip().lower() for d in rval.split(",") if d.strip()]
                     u_deg = str(profile.degree or "").strip().lower() if profile else ""
                     if not has_degree:
                         status = "unknown"
                         has_unknown = True
                         sval = "Not Provided"
                         msg = f"⚠ Information Required: Scheme requires degree in {rval}"
-                    elif (
-                        any(a in u_deg or u_deg in a for a in allowed)
-                        or any(term in u_deg for term in ["b.e", "b.tech", "ug", "bachelor", "engineering", "degree"])
-                    ):
-                        status = "passed"
-                        sval = profile.degree
-                        msg = f"✔ Degree level satisfied: {profile.degree or 'UG'} matches {rval}"
-                        passed_count += 1
                     else:
-                        status = "failed"
-                        has_failed = True
-                        sval = profile.degree
-                        msg = f"❌ Degree mismatch: Scheme requires {rval} (Your degree: {profile.degree})"
+                        def _deg_tokens(val_str):
+                            raw_toks = re.findall(r"[a-z0-9.]+", val_str.lower())
+                            toks = set()
+                            for t in raw_toks:
+                                toks.add(t)
+                                toks.add(t.replace(".", ""))
+                            return toks
+
+                        ug_tokens = {"ug", "undergraduate", "be", "btech", "bsc", "bcom", "ba", "bba", "bca", "bpharm", "barch", "bachelor", "bachelors", "diploma", "engineering", "technical", "degree"}
+                        pg_tokens = {"pg", "postgraduate", "post-graduate", "master", "masters", "mtech", "msc", "me", "mba", "mca", "mcom", "ma", "mpharm"}
+                        phd_tokens = {"phd", "doctoral", "doctorate", "mphil", "research"}
+                        school_tokens = {"school", "10th", "12th", "sslc", "hsc", "matric"}
+
+                        u_toks = _deg_tokens(u_deg)
+                        a_toks = set()
+                        for a in allowed:
+                            a_toks |= _deg_tokens(a)
+
+                        direct_match = bool(u_toks & a_toks) or ("all" in a_toks) or ("any" in a_toks)
+                        tier_match = (
+                            (bool(u_toks & ug_tokens) and bool(a_toks & ug_tokens))
+                            or (bool(u_toks & pg_tokens) and bool(a_toks & pg_tokens))
+                            or (bool(u_toks & phd_tokens) and bool(a_toks & phd_tokens))
+                            or (bool(u_toks & school_tokens) and bool(a_toks & school_tokens))
+                        )
+
+                        if direct_match or tier_match:
+                            status = "passed"
+                            sval = profile.degree
+                            msg = f"✔ Degree level satisfied: {profile.degree or 'UG'} matches {rval}"
+                            passed_count += 1
+                        else:
+                            status = "failed"
+                            has_failed = True
+                            sval = profile.degree
+                            msg = f"❌ Degree mismatch: Scheme requires {rval} (Your degree: {profile.degree})"
 
                 # 12. Course Branch
                 elif rtype == "course_branch":
@@ -374,12 +415,57 @@ class ScholarshipMatchingAgent:
                 eligible = True
                 status_label = "Eligible"
 
+            if not criteria_results:
+                if has_any_profile_data:
+                    profile_bits = [
+                        f"Degree: {profile.degree}" if has_degree else None,
+                        f"CGPA: {profile.cgpa}" if profile and profile.cgpa is not None else None,
+                        f"Income: Rs. {profile.annualIncome:,.0f}" if has_income else None,
+                        f"Category: {profile.category}" if has_category else None,
+                        f"State: {profile.state}" if has_state else None,
+                    ]
+                    profile_str = ", ".join(b for b in profile_bits if b) or "Profile active"
+                    criteria_results.append({
+                        "type": "general",
+                        "operator": "=",
+                        "required_value": "Open / Merit-based",
+                        "student_value": profile_str,
+                        "status": "passed",
+                        "message": to_english(f"✔ Open to your profile ({profile_str}) — no restrictive cutoff failed")
+                    })
+                else:
+                    criteria_results.append({
+                        "type": "profile",
+                        "operator": "=",
+                        "required_value": "Profile Details",
+                        "student_value": "Not Provided",
+                        "status": "unknown",
+                        "message": "⚠ Information Required: Complete your profile (CGPA, Income, Category, State, Degree) to evaluate eligibility."
+                    })
+
             num_amount = parse_amount(s.amount)
             amt_str = to_english(s.amount)
             if amt_str and amt_str[0].isdigit():
                 amt_str = f"Rs. {amt_str}"
 
             clean_reasons = [c["message"] for c in criteria_results] if criteria_results else ["Complete your profile to evaluate eligibility."]
+
+            passed_msgs = [c["message"].replace("✔ ", "").strip() for c in criteria_results if c["status"] == "passed"]
+            failed_or_missing_msgs = [
+                c["message"].replace("❌ ", "").replace("⚠ ", "").replace("ℹ ", "").strip()
+                for c in criteria_results if c["status"] in ("failed", "unknown")
+            ]
+
+            why_recommended = (
+                " | ".join(passed_msgs[:3])
+                if eligible and passed_msgs
+                else (f"Recommended for your profile ({student_profile_snapshot['degree'] or 'UG'})" if eligible else "")
+            )
+            why_not_recommended = (
+                " | ".join(failed_or_missing_msgs[:3])
+                if not eligible and failed_or_missing_msgs
+                else ("" if eligible else "Complete your profile details to qualify for this scheme.")
+            )
 
             results.append({
                 "id": s.s_no,
@@ -398,6 +484,9 @@ class ScholarshipMatchingAgent:
                 "total_requirements": total_reqs,
                 "criteria": criteria_results,
                 "reasons": clean_reasons,
+                "why_recommended": to_english(why_recommended),
+                "why_not_recommended": to_english(why_not_recommended),
+                "student_profile": student_profile_snapshot,
                 "recommendation": to_english(s.notes) or "High Priority Match"
             })
 
