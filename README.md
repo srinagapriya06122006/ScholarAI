@@ -148,10 +148,11 @@ d:/sriramajayam/newbeg/
 │   │   │   └── verification_agent.py             # Cross-auditing logic with compact/fuzzy name matching
 │   │   │
 │   │   ├── services/
+│   │   │   ├── acceptance_effort_service.py      # Statistical Acceptance Probability & Effort-to-Reward engine
 │   │   │   ├── blind_review_service.py           # Blind-Review & Bias-Mitigation PII redactor & candidate anonymizer
 │   │   │   ├── deadline_service.py               # Automated background deadline scanner & alert scheduler
 │   │   │   ├── email_service.py                  # Brevo transactional email delivery service
-│   │   │   ├── prediction_engine.py              # Statistical Acceptance Probability & Effort-to-Reward engine
+│   │   │   ├── otp_service.py                    # 6-digit Brevo Email OTP generation, hashing & verification
 │   │   │   └── translation_service.py            # Cloudflare Workers AI (Llama 3.1 8B) translation service
 │   │   │
 │   │   ├── auth.py                               # JWT token creation, OAuth handling & bcrypt hashing
@@ -215,6 +216,8 @@ d:/sriramajayam/newbeg/
 │   │
 │   ├── services/
 │   │   ├── api.js                                # Central Axios client with auth interceptors
+│   │   ├── authService.js                        # Login, registration, forgot-password, sendOtp & verifyOtp API calls
+│   │   ├── scholarshipJourneyService.js          # Multi-agent scholarship journey orchestration helper
 │   │   ├── translationManager.js                 # Batch request queue, memory + localStorage cache
 │   │   └── voiceService.js                       # Web Speech API STT/TTS engine with speech cleaning
 │   │
@@ -645,15 +648,31 @@ SERPER_API_KEY=your_serper_api_key
 ```
 
 ### 2. Quick Launch Commands
+* **If cloning fresh from GitHub (`git clone`):**
+  Because [.gitignore](.gitignore) excludes secrets and dependencies, complete these once before running:
+  1. Create `backend/.env` with your API keys (`GEMINI_API_KEY`, `BREVO_API_KEY`, `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `SERPER_API_KEY`, `DB_*`).
+  2. Install frontend dependencies in `newbeg/`:
+     ```powershell
+     npm install
+     ```
+  3. Create the Python virtual environment in `newbeg/backend/`:
+     ```powershell
+     python -m venv venv
+     .\venv\Scripts\activate
+     pip install -r requirements.txt
+     # Optional packages for OCR, Excel export, and Playwright RPA:
+     pip install pytesseract pillow pdfplumber pdf2image openpyxl playwright
+     ```
+  *(If running `git pull` in an existing folder that already has `backend/.env`, `backend/venv/`, and `node_modules/`, you can start the servers directly.)*
+
 * **Start Backend**:
   ```powershell
-  cd D:\sriramajayam\newbeg\backend
+  cd backend
   .\venv\Scripts\activate
-  uvicorn app.main:app --reload --port 8000
+  python -m uvicorn app.main:app --reload --port 8000
   ```
 * **Start Frontend**:
   ```powershell
-  cd D:\sriramajayam\newbeg
   npm run dev
   ```
 * **Default Admin Account**:
@@ -1326,27 +1345,31 @@ ight)$$
 
 | Criterion | Implementation & Audit Result | Verification Evidence |
 | :--- | :--- | :--- |
-| **1. Evaluated vs. Eligible vs. Ineligible vs. Applied** | Distinguishes all 54 evaluated scholarships: flags academic/income/degree mismatch as `Ineligible`, tracks `Already Applied` with dossier status, and filters active opportunities. | `summary.total_evaluated: 54`, `summary.total_eligible: 1`, `summary.total_ineligible: 53`, `summary.already_applied_count: 14`. Filter bar provides one-click views for All, High Priority, Eligible, Applied, and Closed. |
-| **2. Individual Probability vs. Selection Rate** | Trained Logistic Regression on 23 ground-truth decisions with Empirical Bayes smoothing. Evaluates individual student's CGPA, income, and verified docs vs. collective provider rates. | 65.2% accuracy, 0.6417 log loss. 62 pending applications strictly excluded from training labels. Distinct metrics: e.g. Scheme #45 has 0% historical selection rate, but applicant gets 59.3% individual odds due to 8.64 CGPA and 100% verified docs. |
-| **3. Approved, Rejected, Pending Counts Separated** | Aggregates MySQL application outcomes into distinct counters. | Displayed on every scholarship card & expandable drawer: `Approved: X`, `Rejected: Y`, `Pending: Z`, `Provider Quota: ~N Grants`. |
-| **4. Deadline Evaluation against Current Date** | Evaluated against `2026-11-05`. Expired schemes lock down with `Application Closed`, disabling application & RPA actions. Renewals handled separately with `Start Renewal RPA Verification`. | 35 Expired/Closed schemes, 2 Renewal Cycles, 17 Open/Rolling schemes. Expired schemes enforce `can_apply: false`. |
-| **5. Top Profile Strength** | Summary KPI reflects the maximum score among evaluated eligible scholarships. | `summary.top_profile_strength = 100.0`. Financial score clamped strictly to `[0.0, 25.0]` (never negative). |
-| **6. Detailed Explainability** | Contextual drawer and insight bullet points explaining competition density, award quotas, missing docs, and deadline urgency. | "Why This Opportunity?" provides 5+ explainable reasons per scheme. Expandable drawer displays 4-part weight breakdown (Academic 40%, Financial 25%, Docs 20%, Profile 15%). |
-| **7. Real MySQL Database Records** | Zero mock data. Computed live from MySQL `scholarship_dbb` across 54 scholarships, 81 users, 85 applications, and 290 documents. | Backed by `AcceptanceEffortService` querying MySQL tables via SQLAlchemy. |
-| **8. Strict UI & Functional Preservation** | Matching Grid, Admin Dashboard, Student Registration, and dark UI styling 100% preserved. | Seamless view toggle `[ 🎓 Matching Grid ]` \| `[ 📊 Acceptance & Effort Calculator ]` inside `RecommendationsPage.jsx`. |
-
+| **1. Evaluated vs. Eligible vs. Ineligible vs. Applied** | Distinguishes all 54 evaluated scholarships: flags academic/income/degree mismatch as `Ineligible`, tracks `Already Applied` with dossier status, and filters active opportunities. | `summary.total_evaluated: 54`, `summary.total_eligible`, `summary.total_ineligible`, `summary.already_applied_count`. Filter bar provides one-click views for All, High Priority, Medium, Low, and Not Recommended. |
+| **2. Individual Probability vs. Selection Rate** | Trained Logistic Regression on resolved decisions with Empirical Bayes smoothing. Evaluates individual student's CGPA, income, and verified docs vs. collective provider rates. | Pending applications strictly excluded from training labels. Distinct metrics per student and scheme. |
+| **3. Approved, Rejected, Pending Counts Separated** | Aggregates MySQL application outcomes into distinct counters. | Displayed on every scholarship card: `Approved / Applicants` and `Provider Quota: ~N Grants`. |
+| **4. Deadline Evaluation against Current Date** | Evaluates deadline windows against current date. Expired schemes lock down with `Application Closed`, disabling application actions. | Renewals handled separately; expired schemes enforce `can_apply: false`. |
+| **5. Top Profile Strength** | Summary KPI reflects the maximum score among evaluated eligible scholarships. | `summary.top_profile_strength` equals max eligible strength. Financial score clamped strictly to `[0.0, 25.0]`. |
+| **6. Detailed Explainability** | Contextual reasoning explaining **Why Recommended** (for eligible schemes) and **Why Not Recommended** (for ineligible/incomplete schemes) alongside competition density and effort breakdown. | Expandable calculation factors display 4-part weight breakdown (Academic 40%, Financial 25%, Docs 20%, Profile 15%). |
+| **7. Real MySQL Database Records** | Zero mock data. Computed live from MySQL `scholarship_dbb` via SQLAlchemy. | Backed by `AcceptanceEffortService` + `ScholarshipMatchingAgent`. |
+| **8. Strict UI & Functional Preservation** | Matching Grid, Acceptance & Effort Calculator, Admin Dashboard, and dark/light themes preserved. | Seamless view toggle `[ Matching Grid ]` \| `[ Acceptance & Effort Calculator ]` inside `RecommendationsPage.jsx`. |
 
 ---
 
-### 📋 7. Final Quality Review & Verification Audit (8/8 Criteria Satisfied)
+## 23. ✨ Latest Updates Summary (Profile-Aware Chatbot, Recommendations, Blind Review & Dual-Path OTP Auth)
 
-| Criterion | Implementation & Audit Result | Verification Evidence |
-| :--- | :--- | :--- |
-| **1. Evaluated vs. Eligible vs. Ineligible vs. Applied** | Distinguishes all 54 evaluated scholarships: flags academic/income/degree mismatch as `Ineligible`, tracks `Already Applied` with dossier status, and filters active opportunities. | `summary.total_evaluated: 54`, `summary.total_eligible: 1`, `summary.total_ineligible: 53`, `summary.already_applied_count: 14`. Filter bar provides one-click views for All, High Priority, Eligible, Applied, and Closed. |
-| **2. Individual Probability vs. Selection Rate** | Trained Logistic Regression on 23 ground-truth decisions with Empirical Bayes smoothing. Evaluates individual student's CGPA, income, and verified docs vs. collective provider rates. | 65.2% accuracy, 0.6417 log loss. 62 pending applications strictly excluded from training labels. Distinct metrics: e.g. Scheme #45 has 0% historical selection rate, but applicant gets 59.3% individual odds due to 8.64 CGPA and 100% verified docs. |
-| **3. Approved, Rejected, Pending Counts Separated** | Aggregates MySQL application outcomes into distinct counters. | Displayed on every scholarship card & expandable drawer: `Approved: X`, `Rejected: Y`, `Pending: Z`, `Provider Quota: ~N Grants`. |
-| **4. Deadline Evaluation against Current Date** | Evaluated against `2026-11-05`. Expired schemes lock down with `Application Closed`, disabling application & RPA actions. Renewals handled separately with `Start Renewal RPA Verification`. | 35 Expired/Closed schemes, 2 Renewal Cycles, 17 Open/Rolling schemes. Expired schemes enforce `can_apply: false`. |
-| **5. Top Profile Strength** | Summary KPI reflects the maximum score among evaluated eligible scholarships. | `summary.top_profile_strength = 100.0`. Financial score clamped strictly to `[0.0, 25.0]` (never negative). |
-| **6. Detailed Explainability** | Contextual drawer and insight bullet points explaining competition density, award quotas, missing docs, and deadline urgency. | "Why This Opportunity?" provides 5+ explainable reasons per scheme. Expandable drawer displays 4-part weight breakdown (Academic 40%, Financial 25%, Docs 20%, Profile 15%). |
-| **7. Real MySQL Database Records** | Zero mock data. Computed live from MySQL `scholarship_dbb` across 54 scholarships, 81 users, 85 applications, and 290 documents. | Backed by `AcceptanceEffortService` querying MySQL tables via SQLAlchemy. |
-| **8. Strict UI & Functional Preservation** | Matching Grid, Admin Dashboard, Student Registration, and dark UI styling 100% preserved. | Seamless view toggle `[ 🎓 Matching Grid ]` \| `[ 📊 Acceptance & Effort Calculator ]` inside `RecommendationsPage.jsx`. |
+1. **Profile-Aware ScholarAI Assistant (`backend/app/agent/rag_agent.py`, `backend/app/main.py`, `src/pages/dashboard/AssistantPage.jsx`)**:
+   - Hybrid dynamic chatbot combining live MySQL profile/matching evaluation (`_build_user_profile_context` + `ScholarshipMatchingAgent`) for structured intents (*Improve my profile*, *Why am I eligible?*, *Best scholarship*, *Compare scholarships*, *Deadline reminder*, *Required documents*, *Next steps*) with **Google Gemini** (`GEMINI_API_KEY`), **Cloudflare Workers AI** (`@cf/meta/llama-3.1-8b-instruct` fallback & multilingual translation), **Live Web Search** (DuckDuckGo, Google News RSS, Wikipedia), and browser **Web Speech API** (STT/TTS).
+   - Dynamically adapts advice to each user's live CGPA (e.g., `8.60` → gap `+0.40` to reach `9.0+`), 10th/12th marks, arrears, income ceilings, missing fields, and document verification statuses, with clean bold/table markdown rendering in `AssistantPage.jsx`.
+
+2. **Dynamic "Why Recommended" & "Why Not Recommended" + Degree-Tier Matching (`backend/app/agent/matching_agent.py`, `backend/app/services/acceptance_effort_service.py`, `src/pages/dashboard/RecommendationsPage.jsx`)**:
+   - Enforced UG / PG / PhD / School degree-tier matching so undergraduate degrees (`B.Tech`, `B.E`, `B.Sc`) do not falsely match PG/PhD-only schemes.
+   - Matching Grid cards keep clean layouts by default and open the **AI Eligibility Report** modal (with live user profile snapshot + `Required` vs. `Yours` badges) on clicking **Why Recommended?** or **Why Not Recommended?**.
+   - **Acceptance & Effort Calculator** tab integrates full `ScholarshipMatchingAgent` eligibility rules, deprioritizes ineligible schemes, and displays profile-specific **Why Recommended** vs. **Why Not Recommended** explanations.
+
+3. **Admin Dashboard Blind-Review Mode (`src/pages/admin/AdminDashboard.jsx`, `backend/app/services/blind_review_service.py`)**:
+   - Interactive **Blind Review: ON / OFF** toggle in the Admin header and **Application Review** modal (`?blind_review=true/false`), showing the **Blind Review Active – Identity Protected** banner, anonymized candidate tokens (`Candidate #APP-{id}`), and `Hidden (Blind Mode)` document lock when active.
+
+4. **Dual-Path Login Authentication (`src/pages/LoginPage.jsx`, `src/services/authService.js`, `backend/app/services/otp_service.py`)**:
+   - **Google Direct Sign-In**: Bypasses OTP and routes straight to `/dashboard`.
+   - **Email & Password Student Login**: Validates credentials, dispatches a 6-digit OTP to the student's email via Brevo (`POST /api/v1/auth/send-otp`), and requires OTP verification (`POST /api/v1/auth/verify-otp`) before completing sign-in (`admin` accounts remain direct).

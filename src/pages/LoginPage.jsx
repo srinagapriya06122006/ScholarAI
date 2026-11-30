@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
-import { Mail, Lock, LogIn, ArrowLeft, RefreshCw } from 'lucide-react';
+import { Mail, Lock, LogIn, ArrowLeft, RefreshCw, ShieldCheck, CheckCircle2, KeyRound } from 'lucide-react';
 import { GlassCard } from '../components/GlassCard';
 import { InputField } from '../components/InputField';
 import { useAuth } from '../hooks/useAuth';
@@ -19,6 +19,20 @@ export const LoginPage = () => {
   const [isLoading, setIsLoading] = useState(false);
   const [forgotLoading, setForgotLoading] = useState(false);
   const [isCfVerified, setIsCfVerified] = useState(false);
+
+  // 2FA Email OTP State (for Email & Password Student Logins)
+  const [isOtpStep, setIsOtpStep] = useState(false);
+  const [otpCode, setOtpCode] = useState('');
+  const [otpError, setOtpError] = useState('');
+  const [otpLoading, setOtpLoading] = useState(false);
+  const [resendCooldown, setResendCooldown] = useState(0);
+  const [pendingAuthData, setPendingAuthData] = useState(null);
+
+  useEffect(() => {
+    if (resendCooldown <= 0) return;
+    const timer = setTimeout(() => setResendCooldown((prev) => Math.max(0, prev - 1)), 1000);
+    return () => clearTimeout(timer);
+  }, [resendCooldown]);
 
   const { login } = useAuth();
   const { showToast } = useToast();
@@ -94,21 +108,96 @@ export const LoginPage = () => {
     setIsLoading(true);
     try {
       const data = await authService.login(formData.email, formData.password);
-      login(data, true);
 
       const isAdmin = data.user?.role === 'admin';
       if (isAdmin) {
+        login(data, true);
         showToast('Welcome, Administrator!', 'success');
         navigate('/admin/dashboard');
-      } else {
-        showToast('Logged in successfully!', 'success');
-        navigate(redirectUrl || '/dashboard');
+        return;
+      }
+
+      // Student Email & Password login -> Send 6-digit OTP to email before completing login
+      const targetEmail = data.user?.email || formData.email.trim().toLowerCase();
+      setPendingAuthData(data);
+      setOtpCode('');
+      setOtpError('');
+
+      try {
+        const otpRes = await authService.sendOtp(targetEmail, data.access_token);
+        setResendCooldown(otpRes.cooldown_seconds || 60);
+        setIsOtpStep(true);
+        showToast(otpRes.message || `Verification code sent to ${targetEmail}`, 'success');
+      } catch (otpErr) {
+        const detail = otpErr.response?.data?.detail || 'Failed to send verification code.';
+        const waitMatch = detail.match(/wait\s+(\d+)\s+seconds/i);
+        if (waitMatch) {
+          setResendCooldown(parseInt(waitMatch[1], 10));
+          setIsOtpStep(true);
+          showToast(detail, 'info');
+        } else {
+          setPendingAuthData(null);
+          showToast(detail, 'error');
+        }
       }
     } catch (err) {
       const errorMsg = err.response?.data?.detail || 'Invalid email or password.';
       showToast(errorMsg, 'error');
     } finally {
       setIsLoading(false);
+    }
+  };
+
+  const handleVerifyOtp = async (e) => {
+    if (e) e.preventDefault();
+    const cleanedOtp = otpCode.trim();
+    if (cleanedOtp.length !== 6 || !/^\d{6}$/.test(cleanedOtp)) {
+      setOtpError('Please enter the 6-digit numeric verification code.');
+      return;
+    }
+
+    const targetEmail = pendingAuthData?.user?.email || formData.email.trim().toLowerCase();
+    setOtpLoading(true);
+    setOtpError('');
+    try {
+      await authService.verifyOtp(targetEmail, cleanedOtp);
+      const verifiedAuth = {
+        ...pendingAuthData,
+        user: {
+          ...(pendingAuthData?.user || {}),
+          is_email_verified: true
+        }
+      };
+      login(verifiedAuth, true);
+      showToast('Email verified! Logged in successfully.', 'success');
+      navigate(redirectUrl || '/dashboard');
+    } catch (err) {
+      const errMsg = err.response?.data?.detail || 'Invalid or expired verification code.';
+      setOtpError(errMsg);
+      showToast(errMsg, 'error');
+    } finally {
+      setOtpLoading(false);
+    }
+  };
+
+  const handleResendOtp = async () => {
+    if (resendCooldown > 0) return;
+    const targetEmail = pendingAuthData?.user?.email || formData.email.trim().toLowerCase();
+    setOtpLoading(true);
+    setOtpError('');
+    try {
+      const res = await authService.sendOtp(targetEmail, pendingAuthData?.access_token);
+      setResendCooldown(res.cooldown_seconds || 60);
+      showToast(res.message || `New verification code sent to ${targetEmail}`, 'success');
+    } catch (err) {
+      const detail = err.response?.data?.detail || 'Could not resend verification code.';
+      const waitMatch = detail.match(/wait\s+(\d+)\s+seconds/i);
+      if (waitMatch) {
+        setResendCooldown(parseInt(waitMatch[1], 10));
+      }
+      showToast(detail, 'error');
+    } finally {
+      setOtpLoading(false);
     }
   };
 
@@ -162,6 +251,88 @@ export const LoginPage = () => {
         </p>
 
         <GlassCard className="border border-white/20 shadow-2xl overflow-hidden p-6 sm:p-8">
+          {isOtpStep ? (
+            <form onSubmit={handleVerifyOtp} className="space-y-5">
+              <div className="text-center space-y-2">
+                <div className="w-12 h-12 mx-auto rounded-2xl bg-gradient-to-tr from-sky-500 to-indigo-600 text-white flex items-center justify-center shadow-lg shadow-sky-500/25">
+                  <ShieldCheck className="w-6 h-6" />
+                </div>
+                <h3 className="text-xl font-extrabold text-slate-900 dark:text-white">
+                  Verify Your Email
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+                  We sent a 6-digit verification code to{' '}
+                  <span className="font-bold text-sky-600 dark:text-sky-400">
+                    {pendingAuthData?.user?.email || formData.email}
+                  </span>
+                  . Enter it below to continue.
+                </p>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-2 text-center">
+                  6-Digit Verification Code
+                </label>
+                <div className="relative">
+                  <KeyRound className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    maxLength={6}
+                    autoFocus
+                    value={otpCode}
+                    onChange={(e) => {
+                      const val = e.target.value.replace(/\D/g, '').slice(0, 6);
+                      setOtpCode(val);
+                      if (otpError) setOtpError('');
+                    }}
+                    placeholder="••••••"
+                    className="w-full pl-10 pr-4 py-3.5 text-center text-xl font-extrabold tracking-[12px] rounded-xl bg-white/80 dark:bg-slate-900/80 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-sky-500"
+                  />
+                </div>
+                {otpError && (
+                  <p className="text-xs text-rose-500 font-semibold mt-2 text-center">{otpError}</p>
+                )}
+              </div>
+
+              <button
+                type="submit"
+                disabled={otpLoading || otpCode.length !== 6}
+                className="w-full flex justify-center items-center py-3.5 px-4 border border-transparent rounded-xl shadow-lg shadow-sky-500/10 text-sm font-semibold text-white bg-gradient-to-r from-sky-500 to-indigo-600 hover:opacity-95 active:scale-[0.99] transition-all disabled:opacity-60 disabled:cursor-not-allowed cursor-pointer"
+              >
+                {otpLoading ? (
+                  <RefreshCw className="w-5 h-5 animate-spin mr-2" />
+                ) : (
+                  <CheckCircle2 className="w-5 h-5 mr-2" />
+                )}
+                {otpLoading ? 'Verifying Code...' : 'Verify & Continue'}
+              </button>
+
+              <div className="flex items-center justify-between text-xs pt-2 border-t border-slate-300/40 dark:border-slate-800/40">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsOtpStep(false);
+                    setPendingAuthData(null);
+                    setOtpCode('');
+                    setOtpError('');
+                  }}
+                  className="text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-white font-semibold cursor-pointer"
+                >
+                  ← Back to Sign In
+                </button>
+                <button
+                  type="button"
+                  onClick={handleResendOtp}
+                  disabled={resendCooldown > 0 || otpLoading}
+                  className="text-sky-600 dark:text-sky-400 font-bold hover:underline disabled:opacity-50 disabled:no-underline cursor-pointer"
+                >
+                  {resendCooldown > 0 ? `Resend in ${resendCooldown}s` : 'Resend Code'}
+                </button>
+              </div>
+            </form>
+          ) : (
+          <>
           <form onSubmit={handleLoginSubmit} className="space-y-5">
             <InputField
               label={t('emailAddress', 'Email Address')}
@@ -257,6 +428,8 @@ export const LoginPage = () => {
               {t('registerHere', 'Register Here')}
             </Link>
           </div>
+          </>
+          )}
         </GlassCard>
       </div>
     </div>
