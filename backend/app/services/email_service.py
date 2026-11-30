@@ -6,6 +6,9 @@ Strictly sends emails to the authenticated student's registered email address.
 import os
 import json
 import logging
+import smtplib
+from email.mime.multipart import MIMEMultipart
+from email.mime.text import MIMEText
 from datetime import datetime
 from dotenv import load_dotenv
 
@@ -16,6 +19,20 @@ logger = logging.getLogger(__name__)
 
 BREVO_API_URL = "https://api.brevo.com/v3/smtp/email"
 RESEND_API_URL = "https://api.resend.com/emails"
+
+
+def get_smtp_config():
+    """Retrieve SMTP configuration safely from environment."""
+    host = os.getenv("SMTP_HOST", "").strip()
+    port_str = os.getenv("SMTP_PORT", "587").strip()
+    try:
+        port = int(port_str)
+    except ValueError:
+        port = 587
+    user = os.getenv("SMTP_USERNAME", "").strip()
+    password = os.getenv("SMTP_PASSWORD", "").strip()
+    from_email = os.getenv("SMTP_FROM_EMAIL", user or "noreply@scholarai.com").strip()
+    return host, port, user, password, from_email
 
 
 def get_brevo_config():
@@ -36,6 +53,11 @@ def get_resend_config():
 
 def check_email_service_configuration():
     """Diagnostic check run at backend startup to inspect email service status."""
+    host, port, user, _, from_email = get_smtp_config()
+    if host and user:
+        logger.info(f"[EmailService] SMTP Service Active (Host: {host}:{port}, User: {user}).")
+        return {"status": "ACTIVE", "provider": "SMTP", "sender": from_email}
+
     brevo_key, sender_email, sender_name = get_brevo_config()
     if brevo_key:
         logger.info(f"[EmailService] Brevo Transactional API Active (Sender: {sender_name} <{sender_email}>).")
@@ -46,8 +68,74 @@ def check_email_service_configuration():
         logger.info(f"[EmailService] Resend API Active (Sender: {resend_from}).")
         return {"status": "ACTIVE", "provider": "RESEND", "sender": resend_from}
         
-    logger.warning("[EmailService] No email provider API key configured. Outgoing emails disabled.")
+    logger.warning("[EmailService] No email provider configured. Outgoing emails disabled.")
     return {"status": "DISABLED", "provider": None, "sender": None}
+
+
+def _send_smtp_email(to_email: str, subject: str, html_content: str, text_content: str = "", student_name: str = "Student") -> dict:
+    """
+    Dispatches email via standard SMTP server using credentials from environment variables.
+    """
+    host, port, user, password, from_email = get_smtp_config()
+    if not host or not user or not password:
+        return {"success": False, "reason": "SMTP_NOT_CONFIGURED"}
+
+    if not to_email or not str(to_email).strip():
+        logger.warning("[EmailService] [SMTP] No student recipient email provided.")
+        return {"success": False, "reason": "NO_RECIPIENT"}
+
+    target_email = str(to_email).strip()
+    target_name = str(student_name).strip() if student_name else "Student"
+
+    msg = MIMEMultipart("alternative")
+    msg["Subject"] = subject
+    msg["From"] = f"ScholarAI Platform <{from_email}>"
+    msg["To"] = f"{target_name} <{target_email}>"
+
+    if text_content:
+        msg.attach(MIMEText(text_content, "plain", "utf-8"))
+    if html_content:
+        msg.attach(MIMEText(html_content, "html", "utf-8"))
+
+    try:
+        if port == 465:
+            server = smtplib.SMTP_SSL(host, port, timeout=12)
+        else:
+            server = smtplib.SMTP(host, port, timeout=12)
+            server.starttls()
+        server.login(user, password)
+        server.send_message(msg)
+        server.quit()
+        logger.info(f"[EmailService] [SMTP] Successfully sent '{subject}' to {target_email}")
+        return {"success": True, "provider": "SMTP"}
+    except Exception as e:
+        logger.error(f"[EmailService] [SMTP] Failed delivery to {target_email}: {e}")
+        return {"success": False, "error": str(e), "provider": "SMTP"}
+
+
+def send_unified_email(to_email: str, subject: str, html_content: str, text_content: str = "", student_name: str = "Student") -> dict:
+    """
+    Resilient email dispatcher:
+    1. Tries SMTP if SMTP credentials are provided in .env
+    2. Falls back to Brevo Transactional API if Brevo key is configured
+    3. Falls back to Resend API if Resend key is configured
+    """
+    host, _, user, password, _ = get_smtp_config()
+    if host and user and password:
+        res = _send_smtp_email(to_email, subject, html_content, text_content, student_name)
+        if res.get("success"):
+            return res
+        logger.warning(f"[EmailService] SMTP failed ({res.get('error')}), falling back to Brevo...")
+
+    brevo_key, _, _ = get_brevo_config()
+    if brevo_key:
+        return _send_brevo_email(to_email, subject, html_content, text_content, student_name)
+
+    resend_key, _, _ = get_resend_config()
+    if resend_key:
+        return _send_resend_fallback(to_email, subject, html_content, text_content)
+
+    return {"success": False, "reason": "NO_EMAIL_PROVIDER_CONFIGURED"}
 
 
 def _send_brevo_email(to_email: str, subject: str, html_content: str, text_content: str = "", student_name: str = "Student") -> dict:
@@ -634,3 +722,314 @@ def send_deadline_reminder_email(
       </div>
     """
     return _send_brevo_email(student_email, subject, _base_email_template(subject, preheader, body_html), student_name=student_name)
+
+
+# 6. Automatic Scholarship Deadline Notification (7-day, 3-day, 1-day, Expired)
+def send_automatic_deadline_email(
+    notification_type: str,
+    student_email: str,
+    student_name: str,
+    scholarship_name: str,
+    deadline: str,
+    scholarship_id: int = None
+) -> dict:
+    """
+    Sends automatic scholarship deadline reminder or expiry notification.
+    Exact templates matching ScholarAI system specification.
+    Uses unified dispatcher (SMTP -> Brevo -> Resend).
+    """
+    name_clean = student_name or "Student"
+    view_url = f"{get_frontend_url()}/dashboard/recommendations"
+    if scholarship_id:
+        view_url = f"{get_frontend_url()}/dashboard/recommendations?id={scholarship_id}"
+
+    if notification_type == "DEADLINE_7_DAYS":
+        subject = "ScholarAI: Scholarship Deadline in 7 Days"
+        text_body = f"""Hello {name_clean},
+
+This is a reminder that the application deadline for:
+
+{scholarship_name}
+
+is {deadline}.
+
+You have 7 days remaining to complete your application.
+
+Please log in to ScholarAI and complete your application before the deadline.
+
+Regards,
+ScholarAI Team"""
+
+        html_body = f"""
+          <div style="text-align: center; margin-bottom: 20px;">
+            <span class="badge badge-purple" style="background-color: #ede9fe; color: #6d28d9;">⏳ 7 Days Remaining</span>
+            <h2 style="margin: 12px 0 4px 0; color: #4338ca; font-size: 18px;">Scholarship Deadline in 7 Days</h2>
+            <p style="margin: 0; font-size: 14px; color: #475569;">Hello {name_clean}, this is a reminder that the application deadline for:</p>
+          </div>
+
+          <div class="info-box" style="border-left: 4px solid #6366f1;">
+            <div style="font-size: 11px; font-weight: 800; color: #4f46e5; text-transform: uppercase; letter-spacing: 0.5px; margin-bottom: 10px;">
+              📋 Scholarship Details
+            </div>
+            <div class="info-row">
+              <span class="info-label">Scholarship Scheme:</span>
+              <span class="info-val">{scholarship_name}</span>
+            </div>
+            <div class="info-row">
+              <span class="info-label">Application Deadline:</span>
+              <span class="info-val" style="color: #4338ca; font-weight: 700;">{deadline}</span>
+            </div>
+            <div class="info-row">
+              <span class="info-label">Time Remaining:</span>
+              <span class="info-val" style="color: #4338ca; font-weight: 800;">7 Days Left</span>
+            </div>
+          </div>
+
+          <p style="font-size: 13px; color: #475569; line-height: 1.6;">
+            You have <strong>7 days remaining</strong> to complete your application. Please log in to ScholarAI and complete your application before the deadline.
+          </p>
+
+          <div style="text-align: center; margin-top: 24px;">
+            <a href="{view_url}" class="btn" style="background-color: #4f46e5;">View Scholarship &amp; Apply Now ↗</a>
+          </div>
+        """
+
+    elif notification_type == "DEADLINE_3_DAYS":
+        subject = "ScholarAI: Scholarship Deadline in 3 Days"
+        text_body = f"""Hello {name_clean},
+
+The application deadline for {scholarship_name}
+is approaching.
+
+Deadline: {deadline}
+
+Only 3 days remain.
+
+Please complete your application before the deadline.
+
+Regards,
+ScholarAI Team"""
+
+        html_body = f"""
+          <div style="text-align: center; margin-bottom: 20px;">
+            <span class="badge" style="background-color: #fef3c7; color: #d97706;">⚠️ 3 Days Remaining</span>
+            <h2 style="margin: 12px 0 4px 0; color: #b45309; font-size: 18px;">Scholarship Deadline in 3 Days</h2>
+            <p style="margin: 0; font-size: 14px; color: #475569;">Hello {name_clean}, the application deadline for <strong>{scholarship_name}</strong> is approaching.</p>
+          </div>
+
+          <div class="info-box" style="border-left: 4px solid #f59e0b;">
+            <div style="font-size: 11px; font-weight: 800; color: #b45309; text-transform: uppercase; letter-spacing: 0.5px; margin-bottom: 10px;">
+              📋 Deadline Approaching
+            </div>
+            <div class="info-row">
+              <span class="info-label">Scholarship Scheme:</span>
+              <span class="info-val">{scholarship_name}</span>
+            </div>
+            <div class="info-row">
+              <span class="info-label">Deadline:</span>
+              <span class="info-val" style="color: #b45309; font-weight: 700;">{deadline}</span>
+            </div>
+            <div class="info-row">
+              <span class="info-label">Time Remaining:</span>
+              <span class="info-val" style="color: #b45309; font-weight: 800;">Only 3 Days Left</span>
+            </div>
+          </div>
+
+          <p style="font-size: 13px; color: #475569; line-height: 1.6;">
+            <strong>Only 3 days remain.</strong> Please complete your application before the deadline to ensure your consideration.
+          </p>
+
+          <div style="text-align: center; margin-top: 24px;">
+            <a href="{view_url}" class="btn" style="background-color: #d97706;">View Scholarship &amp; Submit Application ↗</a>
+          </div>
+        """
+
+    elif notification_type == "DEADLINE_1_DAY":
+        subject = "URGENT: Scholarship Deadline Tomorrow"
+        text_body = f"""Hello {name_clean},
+
+The application deadline for:
+
+{scholarship_name}
+
+is TOMORROW.
+
+Deadline: {deadline}
+
+Please complete your application immediately to avoid missing the deadline.
+
+Regards,
+ScholarAI Team"""
+
+        html_body = f"""
+          <div style="text-align: center; margin-bottom: 20px;">
+            <span class="badge badge-red" style="background-color: #fee2e2; color: #dc2626;">🚨 URGENT: Tomorrow</span>
+            <h2 style="margin: 12px 0 4px 0; color: #b91c1c; font-size: 18px;">Scholarship Deadline Tomorrow!</h2>
+            <p style="margin: 0; font-size: 14px; color: #475569;">Hello {name_clean}, the application deadline for <strong>{scholarship_name}</strong> is <strong>TOMORROW</strong>.</p>
+          </div>
+
+          <div class="info-box" style="border-left: 4px solid #ef4444; background-color: #fef2f2;">
+            <div style="font-size: 11px; font-weight: 800; color: #b91c1c; text-transform: uppercase; letter-spacing: 0.5px; margin-bottom: 10px;">
+              ⚠️ Immediate Action Required
+            </div>
+            <div class="info-row">
+              <span class="info-label">Scholarship Scheme:</span>
+              <span class="info-val">{scholarship_name}</span>
+            </div>
+            <div class="info-row">
+              <span class="info-label">Official Deadline:</span>
+              <span class="info-val" style="color: #b91c1c; font-weight: 800;">{deadline} (TOMORROW)</span>
+            </div>
+          </div>
+
+          <p style="font-size: 13px; color: #475569; line-height: 1.6;">
+            Please complete your application immediately to avoid missing the deadline. Late submissions cannot be accepted.
+          </p>
+
+          <div style="text-align: center; margin-top: 24px;">
+            <a href="{view_url}" class="btn" style="background-color: #dc2626;">Complete Application Immediately ↗</a>
+          </div>
+        """
+
+    elif notification_type == "EXPIRED":
+        subject = "ScholarAI: Scholarship Application Deadline Passed"
+        text_body = f"""Hello {name_clean},
+
+The application deadline for:
+
+{scholarship_name}
+
+has passed.
+
+Deadline: {deadline}
+
+The scholarship has now been marked as expired in ScholarAI.
+
+Regards,
+ScholarAI Team"""
+
+        html_body = f"""
+          <div style="text-align: center; margin-bottom: 20px;">
+            <span class="badge" style="background-color: #f1f5f9; color: #64748b;">🚫 Application Closed</span>
+            <h2 style="margin: 12px 0 4px 0; color: #334155; font-size: 18px;">Scholarship Application Deadline Passed</h2>
+            <p style="margin: 0; font-size: 14px; color: #475569;">Hello {name_clean}, the application deadline for <strong>{scholarship_name}</strong> has passed.</p>
+          </div>
+
+          <div class="info-box" style="border-left: 4px solid #94a3b8;">
+            <div style="font-size: 11px; font-weight: 800; color: #475569; text-transform: uppercase; letter-spacing: 0.5px; margin-bottom: 10px;">
+              📁 Archived Scheme Details
+            </div>
+            <div class="info-row">
+              <span class="info-label">Scholarship Scheme:</span>
+              <span class="info-val">{scholarship_name}</span>
+            </div>
+            <div class="info-row">
+              <span class="info-label">Deadline:</span>
+              <span class="info-val" style="color: #64748b; font-weight: 700;">{deadline}</span>
+            </div>
+            <div class="info-row">
+              <span class="info-label">Status:</span>
+              <span class="info-val" style="color: #64748b; font-weight: 700;">EXPIRED</span>
+            </div>
+          </div>
+
+          <p style="font-size: 13px; color: #475569; line-height: 1.6;">
+            The scholarship has now been marked as expired in ScholarAI. You can explore other active scholarships that match your profile on your dashboard.
+          </p>
+
+          <div style="text-align: center; margin-top: 24px;">
+            <a href="{view_url}" class="btn" style="background-color: #475569;">Explore Active Scholarships ↗</a>
+          </div>
+        """
+    else:
+        logger.warning(f"[EmailService] Unknown notification type '{notification_type}'.")
+        return {"success": False, "reason": "UNKNOWN_NOTIFICATION_TYPE"}
+
+    preheader = f"ScholarAI deadline update for {scholarship_name}: {deadline}"
+    full_html = _base_email_template(subject, preheader, html_body)
+
+    return send_unified_email(
+        to_email=student_email,
+        subject=subject,
+        html_content=full_html,
+        text_content=text_body,
+        student_name=name_clean
+    )
+
+
+def send_otp_verification_email(
+    student_email: str,
+    otp_code: str,
+    student_name: str = "Student"
+) -> dict:
+    """
+    Sends a cryptographically secure 6-digit OTP email to the student via Brevo / SMTP.
+    Valid for 5 minutes.
+    """
+    name_clean = str(student_name).strip() if student_name else "Student"
+    subject = f"🔐 Your ScholarAI Verification Code: {otp_code}"
+    preheader = f"Your single-use ScholarAI verification code is {otp_code}. Valid for 5 minutes."
+
+    text_body = f"""Hello {name_clean},
+
+Your ScholarAI account email verification code is: {otp_code}
+
+This code is single-use and will expire in 5 minutes.
+For security reasons, never share this code with anyone.
+
+If you did not request this verification code, please ignore this email.
+
+Best regards,
+ScholarAI Security Team"""
+
+    html_body = f"""
+      <div style="text-align: center; margin-bottom: 24px;">
+        <span class="badge" style="background-color: #e0f2fe; color: #0369a1; border: 1px solid #bae6fd;">
+          🛡️ Account Security Verification
+        </span>
+        <h2 style="margin: 14px 0 6px 0; color: #0f172a; font-size: 20px; font-weight: 800;">
+          Verify Your Email Address
+        </h2>
+        <p style="margin: 0; font-size: 14px; color: #475569;">
+          Hello <strong>{name_clean}</strong>, use the single-use 6-digit security code below to verify your email on ScholarAI:
+        </p>
+      </div>
+
+      <div style="background: linear-gradient(135deg, #f0f9ff 0%, #e0f2fe 100%); border: 2px dashed #0284c7; border-radius: 16px; padding: 24px; text-align: center; margin: 24px 0;">
+        <div style="font-size: 11px; font-weight: 800; color: #0284c7; text-transform: uppercase; letter-spacing: 1.5px; margin-bottom: 8px;">
+          One-Time Verification Code
+        </div>
+        <div style="font-family: 'Courier New', Courier, monospace; font-size: 38px; font-weight: 900; letter-spacing: 10px; color: #0369a1; margin: 10px 0;">
+          {otp_code}
+        </div>
+        <div style="font-size: 12px; font-weight: 600; color: #0284c7;">
+          ⏱️ Valid for 5 minutes only • Single-use
+        </div>
+      </div>
+
+      <div style="background-color: #f8fafc; border-radius: 12px; padding: 16px; border: 1px solid #e2e8f0; margin-bottom: 20px;">
+        <div style="font-size: 12px; font-weight: 700; color: #334155; margin-bottom: 6px;">
+          🔒 Security Best Practices:
+        </div>
+        <ul style="margin: 0; padding-left: 18px; font-size: 12px; color: #64748b; line-height: 1.6;">
+          <li>ScholarAI administrators will <strong>never</strong> ask for your verification code.</li>
+          <li>This code automatically expires after <strong>5 minutes</strong>.</li>
+          <li>If you did not initiate this request, you can safely disregard this email.</li>
+        </ul>
+      </div>
+
+      <p style="font-size: 12px; color: #94a3b8; text-align: center; margin: 0;">
+        Automated security notification delivered via ScholarAI Brevo Transactional Service.
+      </p>
+    """
+
+    full_html = _base_email_template(subject, preheader, html_body)
+
+    return send_unified_email(
+        to_email=student_email,
+        subject=subject,
+        html_content=full_html,
+        text_content=text_body,
+        student_name=name_clean
+    )
+

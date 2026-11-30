@@ -469,6 +469,80 @@ def _build_sources_section(matches: list, db=None) -> str:
     return section
 
 
+def _build_user_profile_context(db: Session, user_id: int) -> Dict:
+    """Gather the authenticated student's profile, document status, and snapshot text."""
+    user = db.query(models.User).filter(models.User.id == user_id).first()
+    profile = crud.get_user_profile(db, user_id)
+    docs = db.query(models.Document).filter(models.Document.user_id == user_id).all()
+
+    full_name = (user.fullName if user and user.fullName else "Student").strip()
+    cgpa = float(profile.cgpa) if profile and profile.cgpa is not None else None
+    tenth = float(profile.tenthPercentage) if profile and profile.tenthPercentage is not None else None
+    twelfth = float(profile.twelfthPercentage) if profile and profile.twelfthPercentage is not None else None
+    income = float(profile.annualIncome) if profile and profile.annualIncome is not None else None
+    category = (profile.category or "").strip() if profile else ""
+    gender = (profile.gender or "").strip() if profile else ""
+    state = (profile.state or "").strip() if profile else ""
+    degree = (profile.degree or "").strip() if profile else ""
+    arrears_raw = str(profile.arrears).strip() if profile and profile.arrears is not None else ""
+    has_arrears = arrears_raw not in ("", "0", "None", "none", "No", "no", "false", "False")
+
+    completeness = crud.calculate_profile_completion(profile) if profile else 0
+
+    core_required = {
+        "CGPA": cgpa is not None,
+        "10th %": tenth is not None,
+        "12th %": twelfth is not None,
+        "Annual Income": income is not None,
+        "Category": bool(category),
+        "Gender": bool(gender),
+        "State": bool(state),
+        "Degree": bool(degree),
+    }
+    missing_fields = [k for k, present in core_required.items() if not present]
+
+    doc_status_map = {d.document_type.lower(): (d.status or "Uploaded") for d in docs if d.document_type}
+    core_doc_types = ["aadhaar", "income", "community", "college", "tenth", "twelfth"]
+    missing_docs = [d.title() for d in core_doc_types if d not in doc_status_map]
+    verified_docs = [d.title() for d, st in doc_status_map.items() if st.lower() == "verified"]
+    mismatch_docs = [d.title() for d, st in doc_status_map.items() if st.lower() == "mismatch"]
+    uploaded_docs = [d.title() for d in doc_status_map.keys()]
+
+    snapshot_parts = [
+        f"CGPA: {cgpa:.2f}" if cgpa is not None else "CGPA: Not Set",
+        f"Income: ₹{income:,.0f}" if income is not None else "Income: Not Set",
+        f"Category: {category or 'Not Set'}",
+        f"State: {state or 'Not Set'}",
+        f"Degree: {degree or 'Not Set'}",
+    ]
+    snapshot_line = f"👤 **{full_name}** ({' | '.join(snapshot_parts)})"
+
+    return {
+        "user": user,
+        "profile": profile,
+        "full_name": full_name,
+        "cgpa": cgpa,
+        "tenth": tenth,
+        "twelfth": twelfth,
+        "income": income,
+        "category": category,
+        "gender": gender,
+        "state": state,
+        "degree": degree,
+        "arrears_raw": arrears_raw,
+        "has_arrears": has_arrears,
+        "completeness": completeness,
+        "missing_fields": missing_fields,
+        "docs": docs,
+        "doc_status_map": doc_status_map,
+        "uploaded_docs": uploaded_docs,
+        "missing_docs": missing_docs,
+        "verified_docs": verified_docs,
+        "mismatch_docs": mismatch_docs,
+        "snapshot_line": snapshot_line,
+    }
+
+
 # ─────────────────────────────────────────────
 # Main RAG Response Generator
 def _generate_rag_response_en(user_query: str, user_profile_summary: str = "", extra_context: str = "", db: Session = None, user_id: int = None) -> Dict:
@@ -480,38 +554,54 @@ def _generate_rag_response_en(user_query: str, user_profile_summary: str = "", e
     if any(p in q_lower for p in ["why am i eligible", "why eligible", "am i eligible", "why am i"]):
         if db and user_id:
             from .matching_agent import ScholarshipMatchingAgent
+            ctx = _build_user_profile_context(db, user_id)
             matches = ScholarshipMatchingAgent(db).match_scholarships(user_id)
 
             eligible = [m for m in matches if m["status"] == "Eligible"]
-            partial = [m for m in matches if m["status"] == "Partially Eligible"]
+            pending = [m for m in matches if m["status"] in ("Pending", "Partially Eligible")]
 
-            if not eligible and not partial:
-                message = "🎯 **Result**\nNo eligible scholarships matched your current profile.\n\n"
-                message += "💡 **Next Steps**\nComplete your profile (CGPA, Income, Category) and upload required certificates to unlock matches.\n\n"
+            if not eligible and not pending:
+                message = f"🎯 **Result ({ctx['full_name']})**\n{ctx['snapshot_line']}\n\n"
+                message += "No eligible scholarships matched your current profile.\n\n"
+                if ctx["missing_fields"]:
+                    message += f"💡 **Next Steps**\nAdd missing profile details (**{', '.join(ctx['missing_fields'])}**) and upload required certificates to unlock matches.\n\n"
+                else:
+                    failed_hints = [r.replace("❌ ", "") for m in matches[:2] for r in (m.get("reasons") or []) if "❌" in r][:2]
+                    if failed_hints:
+                        message += "💡 **Why Current Schemes Didn't Match**\n"
+                        for fh in failed_hints:
+                            message += f"* {fh}\n"
+                        message += "\n"
+                    else:
+                        message += "💡 **Next Steps**\nReview your profile details and upload verified certificates to check additional schemes.\n\n"
                 message += "📌 **Note**\nFinal eligibility must be confirmed by the scholarship authority.\n\n[Edit Profile →] [Upload Documents →]"
                 return {"answer": message, "citations": [], "confidence": "HIGH"}
 
-            message = f"🎯 **Result**\nYou appear eligible for **{len(eligible)} scholarship{'s' if len(eligible) != 1 else ''}**.\n\n"
-            message += "You're eligible because your academic performance, degree, income, and required profile criteria match the scholarship requirements.\n\n"
+            message = f"🎯 **Result ({ctx['full_name']})**\n{ctx['snapshot_line']}\n\n"
+            message += f"You appear eligible for **{len(eligible)} scholarship{'s' if len(eligible) != 1 else ''}** based on your current profile details.\n\n"
 
             if eligible:
                 top = eligible[0]
                 dl = top.get("deadline") or "Not verified"
+                passed_reasons = [r for r in (top.get("reasons") or []) if "✔" in r][:3]
+                reason_summary = "; ".join(r.replace("✔ ", "") for r in passed_reasons) if passed_reasons else "Matches your academic, income, and category profile"
                 message += f"🏆 **Top Match**\n**{top['scholarship_name']} — {top['match_percentage']}%**\n"
                 message += f"* Funding: {_format_amt(top['amount'])}\n"
                 message += f"* Deadline: {dl}\n"
-                message += f"* Reason: Strong match with your profile\n\n"
+                message += f"* Why you qualify: {reason_summary}\n\n"
 
                 if len(eligible) > 1:
                     message += "⭐ **Other Matches**\n"
                     for m in eligible[1:4]:
-                        message += f"* {m['scholarship_name']} — {m['match_percentage']}%\n"
+                        message += f"* {m['scholarship_name']} — {m['match_percentage']}% ({_format_amt(m['amount'])})\n"
                     message += "\n"
 
-            if partial and len(eligible) < 2:
-                message += "⏳ **Pending Verification**\n"
-                for m in partial[:2]:
-                    message += f"* {m['scholarship_name']} — {m['match_percentage']}%\n"
+            if pending and len(eligible) < 2:
+                message += "⏳ **Pending / Missing Profile Details**\n"
+                for m in pending[:2]:
+                    pending_reasons = [r for r in (m.get("reasons") or []) if "⚠" in r][:1]
+                    hint = f" — {pending_reasons[0]}" if pending_reasons else ""
+                    message += f"* {m['scholarship_name']} — {m['match_percentage']}%{hint}\n"
                 message += "\n"
 
             message += "📌 **Note**\nFinal eligibility must be confirmed by the scholarship authority.\n\n"
@@ -523,17 +613,18 @@ def _generate_rag_response_en(user_query: str, user_profile_summary: str = "", e
     if "compare" in q_lower and "scholarship" in q_lower:
         if db and user_id:
             from .matching_agent import ScholarshipMatchingAgent
+            ctx = _build_user_profile_context(db, user_id)
             matches = ScholarshipMatchingAgent(db).match_scholarships(user_id)
             top_matches = matches[:5]
 
-            message = "🎯 **Scholarship Comparison**\n\n"
+            message = f"🎯 **Scholarship Comparison**\n{ctx['snapshot_line']}\n\n"
             message += "| Scholarship | Match | Funding | Deadline | Status |\n"
             message += "| --- | --- | --- | --- | --- |\n"
             for m in top_matches:
                 dl = m.get("deadline") or "Not verified"
                 message += f"| {m['scholarship_name']} | {m['match_percentage']}% | {_format_amt(m['amount'])} | {dl} | {m['status']} |\n"
 
-            message += "\n📌 **Note**\nFinal eligibility must be confirmed by the scholarship authority.\n\n"
+            message += "\n📌 **Note**\nMatch percentages and statuses are calculated directly from your profile. Final eligibility must be confirmed by the scholarship authority.\n\n"
             message += "[View Eligible Scholarships →]"
             return {"answer": message, "citations": [], "confidence": "HIGH"}
 
@@ -541,19 +632,21 @@ def _generate_rag_response_en(user_query: str, user_profile_summary: str = "", e
     if "deadline" in q_lower:
         if db and user_id:
             from .matching_agent import ScholarshipMatchingAgent
+            ctx = _build_user_profile_context(db, user_id)
             matches = ScholarshipMatchingAgent(db).match_scholarships(user_id)
-            eligible_matches = [m for m in matches if m["status"] in ("Eligible", "Partially Eligible")]
+            eligible_matches = [m for m in matches if m["status"] in ("Eligible", "Pending", "Partially Eligible")]
 
             if not eligible_matches:
-                message = "⏰ **Deadline Reminder**\nNo active deadlines for eligible scholarships at this time.\n\n"
+                message = f"⏰ **Deadline Reminder**\n{ctx['snapshot_line']}\n\nNo active deadlines for matched scholarships at this time.\n\n"
                 message += "[View Eligible Scholarships →]"
                 return {"answer": message, "citations": [], "confidence": "HIGH"}
 
             sorted_matches = sorted(eligible_matches, key=lambda m: _get_deadline_urgency(m["deadline"])[2])
-            message = "⏰ **Upcoming Deadlines**\n\n"
+            message = f"⏰ **Upcoming Deadlines**\n{ctx['snapshot_line']}\n\n"
             for m in sorted_matches[:5]:
                 dl = m.get("deadline") or "Not verified"
-                message += f"* **{m['scholarship_name']}**: {dl}\n"
+                emoji, urgency_label, _ = _get_deadline_urgency(dl)
+                message += f"* **{m['scholarship_name']}** ({m['status']}): {dl} ({emoji} {urgency_label})\n"
 
             message += "\n📌 **Note**\nSubmit applications early to avoid last-minute portal issues.\n\n"
             message += "[View Eligible Scholarships →]"
@@ -562,43 +655,111 @@ def _generate_rag_response_en(user_query: str, user_profile_summary: str = "", e
     # ─── INTENT 4: Improve my profile ───────────────────────────────────────
     if any(p in q_lower for p in ["improve my profile", "improve profile", "how can i improve", "strengthen my profile"]):
         if db and user_id:
-            profile = crud.get_user_profile(db, user_id)
-            cgpa = profile.cgpa or 0.0
+            ctx = _build_user_profile_context(db, user_id)
+            cgpa = ctx["cgpa"]
+            tenth = ctx["tenth"]
+            twelfth = ctx["twelfth"]
+            income = ctx["income"]
+            completeness = ctx["completeness"]
+            missing_fields = ctx["missing_fields"]
+            missing_docs = ctx["missing_docs"]
+            mismatch_docs = ctx["mismatch_docs"]
+            verified_docs = ctx["verified_docs"]
+            docs = ctx["docs"]
 
-            elig_required = {
-                "CGPA": profile.cgpa is not None,
-                "Annual Income": profile.annualIncome is not None,
-                "Category": bool(profile.category),
-                "Gender": bool(profile.gender),
-                "State": bool(profile.state),
-                "Degree": bool(profile.degree),
-            }
-            elig_filled = sum(elig_required.values())
-            elig_pct = int((elig_filled / len(elig_required)) * 100)
-
-            docs = db.query(models.Document).filter(models.Document.user_id == user_id).all()
-            uploaded_doc_types = [d.document_type for d in docs]
-            all_req_docs = ["aadhaar", "income", "community", "college", "tenth", "twelfth"]
-            missing_docs = [d.title() for d in all_req_docs if d not in uploaded_doc_types]
-
-            message = f"🎯 **Profile Completeness: {elig_pct}%**\n\n"
+            message = f"🎯 **Profile Completeness: {completeness}%**\n{ctx['snapshot_line']}\n\n"
             message += "**Recommendations:**\n"
-            if missing_docs:
-                message += f"* **Upload Documents**: {', '.join(missing_docs[:3])}\n"
-            if cgpa < 9.0:
-                message += "* **Academic Score**: Maintaining 9.0+ CGPA qualifies for top merit schemes\n"
-            if elig_pct < 100:
-                missing_fields = [k for k, v in elig_required.items() if not v]
-                message += f"* **Complete Profile**: Fill in {', '.join(missing_fields)}\n"
-            if elig_pct == 100 and not missing_docs:
-                message += "* Profile is complete and ready for applications!\n"
 
-            message += "\n📌 **Note**\nVerified documents help unlock higher matching accuracy.\n\n"
+            # 1. Dynamic Academic Score (CGPA) guidance tied to actual value
+            if cgpa is None:
+                message += "* **Academic Score**: Add your current CGPA in your profile — **8.0+** unlocks merit schemes and **9.0+** qualifies for top merit scholarships\n"
+            elif cgpa < 7.5:
+                gap_75 = 7.5 - cgpa
+                gap_90 = 9.0 - cgpa
+                message += f"* **Academic Score**: Because your current CGPA is **{cgpa:.2f}**, aim to raise it to **7.5+** (+{gap_75:.2f}) for schemes like Pragati and **9.0+** (+{gap_90:.2f}) to qualify for top merit scholarships\n"
+            elif cgpa < 8.0:
+                gap_80 = 8.0 - cgpa
+                gap_90 = 9.0 - cgpa
+                message += f"* **Academic Score**: Because your current CGPA is **{cgpa:.2f}**, push to **8.0+** (+{gap_80:.2f}) for NSP Merit and aim to maintain **9.0+** (+{gap_90:.2f}) for top merit schemes\n"
+            elif cgpa < 9.0:
+                gap_90 = 9.0 - cgpa
+                message += f"* **Academic Score**: Because your current CGPA is **{cgpa:.2f}**, aim to reach and maintain **9.0+ CGPA** (+{gap_90:.2f} needed) to qualify for top merit schemes\n"
+            else:
+                message += f"* **Academic Score**: Your CGPA is **{cgpa:.2f}** — keep maintaining **9.0+ CGPA** to stay qualified for top merit schemes\n"
+
+            # 2. 10th / 12th marks
+            if tenth is not None and twelfth is not None:
+                if tenth < 80 or twelfth < 80:
+                    message += f"* **Board Marks**: Your 10th (**{tenth:.1f}%**) and 12th (**{twelfth:.1f}%**) scores are recorded; focus on keeping your college CGPA high for merit-cum-means schemes\n"
+            elif tenth is None or twelfth is None:
+                missing_boards = [b for b, val in [("10th %", tenth), ("12th %", twelfth)] if val is None]
+                message += f"* **Board Marks**: Add your {', '.join(missing_boards)} so school-level merit criteria can be matched automatically\n"
+
+            # 3. Arrears check
+            if ctx["has_arrears"]:
+                message += f"* **Active Arrears ({ctx['arrears_raw']})**: Clear your pending arrears, as most merit and renewal scholarships require **0 arrears**\n"
+
+            # 4. Income & category/quota guidance
+            if income is not None:
+                if income <= 200000:
+                    message += f"* **Income Eligibility**: Your declared annual income (**₹{income:,.0f}**) fits within **₹2,00,000** low-income and **₹8,00,000** merit-cum-means limits — keep a recent Tahsildar Income Certificate ready\n"
+                elif income <= 800000:
+                    message += f"* **Income Eligibility**: Your declared annual income (**₹{income:,.0f}**) fits within **₹8,00,000** limits (e.g. Pragati/merit-cum-means), though schemes capped at ₹2,00,000 won't apply\n"
+                else:
+                    message += f"* **Merit Focus**: With an annual income of **₹{income:,.0f}**, focus on pure merit and institutional scholarships that have no income ceiling\n"
+
+            # 5. Missing profile fields
+            if missing_fields:
+                message += f"* **Complete Profile**: Fill in missing details — **{', '.join(missing_fields)}**\n"
+
+            # 6. Document status (mismatches, missing, unverified)
+            if mismatch_docs:
+                message += f"* **Fix Document Mismatch**: Re-upload **{', '.join(mismatch_docs)}** so OCR details match your profile\n"
+            if missing_docs:
+                message += f"* **Upload Documents**: Missing **{', '.join(missing_docs)}**\n"
+            elif len(verified_docs) < len(docs):
+                message += f"* **Verify Documents**: **{len(verified_docs)} of {len(docs)}** uploaded documents are verified — verify the rest to boost matching accuracy\n"
+
+            if completeness == 100 and not missing_docs and not mismatch_docs and not ctx["has_arrears"]:
+                message += f"* Profile is complete (**100%**) with **{len(verified_docs)}/{len(docs)}** verified documents and ready for applications!\n"
+
+            message += f"\n📌 **Note**\nVerified documents ({len(verified_docs)}/{len(docs)} verified) help unlock higher matching accuracy.\n\n"
             message += "[Edit Profile →] [Upload Documents →]"
             return {"answer": message, "citations": [], "confidence": "HIGH"}
 
     # ─── INTENT 5: Required documents ───────────────────────────────────────
     if any(p in q_lower for p in ["required documents", "required document", "what documents", "documents needed", "which documents"]):
+        if db and user_id:
+            ctx = _build_user_profile_context(db, user_id)
+            message = f"📄 **Required Documents ({ctx['full_name']})**\n{ctx['snapshot_line']}\n\n"
+            if ctx["uploaded_docs"]:
+                status_parts = [f"{doc} ({ctx['doc_status_map'][doc.lower()]})" for doc in ctx["uploaded_docs"]]
+                message += f"**Already Uploaded ({len(ctx['uploaded_docs'])}):**\n* {', '.join(status_parts)}\n\n"
+            if ctx["missing_docs"]:
+                message += "**Still Missing (Core Documents):**\n"
+                for d in ctx["missing_docs"]:
+                    message += f"* {d} Certificate / Record\n"
+                message += "\n"
+            else:
+                message += "**Core Documents:**\n* All 6 core documents (Aadhaar, Income, Community, College, 10th, 12th) are uploaded!\n\n"
+
+            extra_needed = []
+            if ctx["profile"] and getattr(ctx["profile"], "firstGraduate", False) and "first_graduate" not in ctx["doc_status_map"]:
+                extra_needed.append("First Graduate Certificate (Tahsildar)")
+            if ctx["profile"] and getattr(ctx["profile"], "sportsQuota", False) and "sports" not in ctx["doc_status_map"]:
+                extra_needed.append("Sports Quota Certificate")
+            if ctx["profile"] and getattr(ctx["profile"], "ncc", False) and "ncc" not in ctx["doc_status_map"]:
+                extra_needed.append("NCC Certificate")
+            if extra_needed:
+                message += "**Quota-Specific Documents for Your Profile:**\n"
+                for ed in extra_needed:
+                    message += f"* {ed}\n"
+                message += "\n"
+
+            message += "📌 **Note**\nRequirements vary slightly per scheme. Verify on the official scholarship portal.\n\n"
+            message += "[Upload Documents →]"
+            return {"answer": message, "citations": [], "confidence": "HIGH"}
+
         message = "📄 **Required Documents**\n\n"
         message += "**Common Documents:**\n"
         message += "* Aadhaar Card\n"
@@ -616,60 +777,79 @@ def _generate_rag_response_en(user_query: str, user_profile_summary: str = "", e
     if any(p in q_lower for p in ["best scholarship", "which scholarship", "top scholarship", "recommend", "should i apply"]):
         if db and user_id:
             from .matching_agent import ScholarshipMatchingAgent
+            ctx = _build_user_profile_context(db, user_id)
             matches = ScholarshipMatchingAgent(db).match_scholarships(user_id)
             eligible_matches = [m for m in matches if m["status"] == "Eligible"]
             if not eligible_matches:
-                eligible_matches = [m for m in matches if m["status"] == "Partially Eligible"]
+                eligible_matches = [m for m in matches if m["status"] in ("Pending", "Partially Eligible")]
 
             if eligible_matches:
                 top = eligible_matches[0]
                 dl = top.get("deadline") or "Not verified"
+                passed_reasons = [r for r in (top.get("reasons") or []) if "✔" in r][:3]
+                reason_summary = "; ".join(r.replace("✔ ", "") for r in passed_reasons) if passed_reasons else "Best overall match for your profile"
 
-                message = f"🎯 **Result**\nYou appear eligible for **{len(eligible_matches)} scholarship{'s' if len(eligible_matches) != 1 else ''}**.\n\n"
+                message = f"🎯 **Result ({ctx['full_name']})**\n{ctx['snapshot_line']}\n\n"
+                message += f"You have **{len(eligible_matches)} recommended scholarship{'s' if len(eligible_matches) != 1 else ''}**.\n\n"
                 message += f"🏆 **Top Match**\n**{top['scholarship_name']} — {top['match_percentage']}%**\n"
                 message += f"* Funding: {_format_amt(top['amount'])}\n"
                 message += f"* Deadline: {dl}\n"
-                message += f"* Reason: Strong match with your profile\n\n"
+                message += f"* Why it fits you: {reason_summary}\n\n"
 
                 if len(eligible_matches) > 1:
                     message += "⭐ **Other Matches**\n"
                     for m in eligible_matches[1:4]:
-                        message += f"* {m['scholarship_name']} — {m['match_percentage']}%\n"
+                        message += f"* {m['scholarship_name']} — {m['match_percentage']}% ({_format_amt(m['amount'])})\n"
                     message += "\n"
 
                 message += "📌 **Note**\nFinal eligibility must be confirmed by the scholarship authority.\n\n"
                 message += "[View Eligible Scholarships →] [Upload Documents →]"
             else:
-                message = "🎯 **Result**\nNo eligible scholarships matched yet.\n\n💡 **Recommendation**\nComplete your profile and upload documents to get personalized recommendations.\n\n[Edit Profile →]"
+                message = f"🎯 **Result ({ctx['full_name']})**\n{ctx['snapshot_line']}\n\nNo eligible scholarships matched yet.\n\n"
+                if ctx["missing_fields"]:
+                    message += f"💡 **Recommendation**\nAdd missing profile details (**{', '.join(ctx['missing_fields'])}**) and upload documents to get personalized recommendations.\n\n[Edit Profile →]"
+                else:
+                    failed_hints = [r.replace("❌ ", "") for m in matches[:2] for r in (m.get("reasons") or []) if "❌" in r][:2]
+                    if failed_hints:
+                        message += "💡 **Blocking Criteria**\n"
+                        for fh in failed_hints:
+                            message += f"* {fh}\n"
+                        message += "\n[Edit Profile →] [View Eligible Scholarships →]"
+                    else:
+                        message += "💡 **Recommendation**\nCheck your profile values and upload verified documents to unlock more schemes.\n\n[Edit Profile →]"
             return {"answer": message, "citations": [], "confidence": "HIGH"}
 
     # ─── INTENT 7: What should I do next / next steps ───────────────────────
     if any(p in q_lower for p in ["what should i do", "next steps", "action", "what next", "apply now"]):
         if db and user_id:
             from .matching_agent import ScholarshipMatchingAgent
+            ctx = _build_user_profile_context(db, user_id)
             matches = ScholarshipMatchingAgent(db).match_scholarships(user_id)
             eligible_matches = sorted(
                 [m for m in matches if m["status"] == "Eligible"],
                 key=lambda m: _get_deadline_urgency(m["deadline"])[2]
             )
-            docs = db.query(models.Document).filter(models.Document.user_id == user_id).all()
-            uploaded_types = [d.document_type for d in docs]
-            missing_docs = [d for d in ["aadhaar", "income", "community", "college", "tenth", "twelfth"] if d not in uploaded_types]
 
-            message = "**🎯 Recommended Next Steps**\n\n"
+            message = f"🎯 **Recommended Next Steps ({ctx['full_name']})**\n{ctx['snapshot_line']}\n\n"
             step = 1
+            if ctx["missing_fields"]:
+                message += f"{step}. **Complete Profile ({ctx['completeness']}%)** — Add {', '.join(ctx['missing_fields'][:3])}\n"
+                step += 1
+            if ctx["cgpa"] is not None and ctx["cgpa"] < 9.0:
+                message += f"{step}. **Boost CGPA** — Currently **{ctx['cgpa']:.2f}**; reaching **9.0+** (+{9.0 - ctx['cgpa']:.2f}) unlocks top merit schemes\n"
+                step += 1
             if eligible_matches:
                 top = eligible_matches[0]
                 message += f"{step}. **Apply for {top['scholarship_name']}** (Deadline: {top['deadline']})\n"
                 step += 1
-            if missing_docs:
-                message += f"{step}. **Upload Documents** — {', '.join(d.title() for d in missing_docs[:3])}\n"
+            if ctx["missing_docs"]:
+                message += f"{step}. **Upload Documents** — {', '.join(ctx['missing_docs'][:3])}\n"
                 step += 1
             if len(eligible_matches) > 1:
                 message += f"{step}. **Apply for {eligible_matches[1]['scholarship_name']}**\n"
                 step += 1
             message += f"{step}. Confirm application submission on the official portal.\n\n"
-            message += "**📌 Note**\nKeep all scanned certificates ready before starting your application.\n\n"
+            message += "📌 **Note**\nKeep all scanned certificates ready before starting your application.\n\n"
             message += "[View Eligible Scholarships →] [Upload Documents →]"
             return {"answer": message, "citations": [], "confidence": "HIGH"}
 

@@ -13,8 +13,9 @@ class DocumentClassificationAgent:
                 "aadhaar", "enrollment no", "enrolment no"
             ],
             "income": [
-                "income certificate", "annual income", "revenue department", 
-                "tahsildar", "tashildar", "family income"
+                "income certificate", "annual income", "family income",
+                "total annual income", "income from all sources", "parents income",
+                "annual gross income"
             ],
             "community": [
                 "community certificate", "scheduled caste", "backward class", 
@@ -38,14 +39,20 @@ class DocumentClassificationAgent:
                 "benchmark disability"
             ],
             "sportsQuota": [
-                "sports development authority", "sports certificate", "merit certificate",
-                "sports quota", "national championship", "state championship",
-                "inter-university", "gold medalist", "athletics", "tournament"
+                "sports development authority", "sdat", "sports certificate", "certificate of merit",
+                "merit certificate", "sports quota", "national championship", "state championship",
+                "inter-university", "inter university", "gold medal", "silver medal", "bronze medal",
+                "medalist", "athletics", "tournament", "athletic representation", "sports association",
+                "sports meet", "sports council", "sports federation", "sgfi", "aiu", "games",
+                "badminton", "cricket", "football", "basketball", "volleyball", "kabaddi", "hockey",
+                "sports merit", "sports board"
             ],
             "firstGraduate": [
-                "first graduate certificate", "first generation graduate",
-                "no graduate in family", "tahsildar", "first graduate",
-                "first-graduate", "degree in family"
+                "first graduate certificate", "first generation graduate", "first graduate",
+                "first-graduate", "no graduate in family", "higher education (j2) department",
+                "first generation", "degree in family", "family members has graduated",
+                "first college graduate", "non-graduate family", "first graduate scheme",
+                "g.o. (ms) no. 85"
             ],
             "ncc": [
                 "national cadet corps", "ncc", "directorate general ncc",
@@ -61,7 +68,7 @@ class DocumentClassificationAgent:
             ]
         }
 
-    def classify(self, text: str) -> str:
+    def classify(self, text: str, expected_type: str = None) -> str:
         text_lower = text.lower()
         scores = {}
 
@@ -71,6 +78,20 @@ class DocumentClassificationAgent:
                 if kw in text_lower:
                     matches += 1
             scores[doc_type] = matches
+
+        # If expected_type is provided and has matches, favor expected_type
+        if expected_type and expected_type in scores and scores[expected_type] > 0:
+            best_type, max_score = max(scores.items(), key=lambda x: x[1])
+            if best_type != expected_type:
+                # Disambiguate common overlapping terms
+                if expected_type == "firstGraduate" and any(k in text_lower for k in ("first graduate", "first-graduate", "no graduate", "higher education")):
+                    return "firstGraduate"
+                if expected_type in ("sportsQuota", "sports") and any(k in text_lower for k in ("sports", "merit", "athletic", "championship", "tournament", "games")):
+                    return "sportsQuota"
+                if scores[expected_type] >= max_score - 1:
+                    return expected_type
+            else:
+                return expected_type
 
         # Find the type with highest matches
         best_type, max_score = max(scores.items(), key=lambda x: x[1])

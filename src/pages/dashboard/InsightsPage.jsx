@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import { GlassCard } from '../../components/GlassCard';
 import { ThemeToggle } from '../../components/ThemeToggle';
 import { LanguageSelector } from '../../components/LanguageSelector';
@@ -15,13 +15,16 @@ import {
   AlertTriangle,
   CheckCircle,
   FileWarning,
-  Loader
+  Loader,
+  ArrowRight
 } from 'lucide-react';
 
 export const InsightsPage = () => {
+  const navigate = useNavigate();
   const [scholarships, setScholarships] = useState([]);
   const [userProfile, setUserProfile] = useState(null);
   const [stats, setStats] = useState(null);
+  const [dbNotifications, setDbNotifications] = useState([]);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
@@ -72,6 +75,13 @@ export const InsightsPage = () => {
         console.error(err);
         setLoading(false);
       });
+
+    // Load active notifications
+    api.get('/notifications')
+      .then(res => {
+        setDbNotifications(res.data?.notifications || []);
+      })
+      .catch(err => console.error('Failed to load notifications:', err));
   }, []);
 
   // --- Dynamic Calculations ---
@@ -163,6 +173,41 @@ export const InsightsPage = () => {
       }
     });
   }
+
+  // Combine database notifications and eligible scholarships closing soon for dedicated deadline cards
+  const deadlineReminders = [];
+
+  // 1. From database notifications
+  dbNotifications.forEach((n) => {
+    if (['DEADLINE_7_DAYS', 'DEADLINE_3_DAYS', 'DEADLINE_1_DAY', 'EXPIRED'].includes(n.notification_type)) {
+      const days = n.notification_type === 'DEADLINE_7_DAYS' ? 7 : (n.notification_type === 'DEADLINE_3_DAYS' ? 3 : (n.notification_type === 'DEADLINE_1_DAY' ? 1 : 0));
+      deadlineReminders.push({
+        id: n.id,
+        name: n.scholarship_name || 'Scholarship Scheme',
+        days: days,
+        isExpired: n.notification_type === 'EXPIRED',
+        deadline: '30 September 2026',
+        message: n.message
+      });
+    }
+  });
+
+  // 2. From eligible scholarships closing soon if no db notifications
+  if (deadlineReminders.length === 0) {
+    eligibleScholarships.slice(0, 3).forEach((sch) => {
+      const days = getDaysLeft(sch.deadline);
+      if (days <= 30) {
+        deadlineReminders.push({
+          id: sch.s_no,
+          name: sch.scholarship_name,
+          days: days,
+          isExpired: days <= 0,
+          deadline: sch.deadline || '30 September 2026'
+        });
+      }
+    });
+  }
+
 
   return (
     <div className="min-h-screen bg-custom-image flex flex-col justify-between overflow-x-hidden relative transition-colors duration-300">
@@ -283,32 +328,98 @@ export const InsightsPage = () => {
               </div>
             </GlassCard>
 
-            {/* Widget 3: AI Notifications */}
+            {/* Widget 3: AI Notifications (with Scholarship Deadline Reminders) */}
             <GlassCard className="border border-white/20 p-6 min-h-[380px] flex flex-col">
-              <h3 className="text-sm font-black text-slate-850 dark:text-slate-200 mb-6 uppercase tracking-wider flex items-center gap-2">
-                <Bell className="w-4.5 h-4.5 text-emerald-500" /> AI Notifications
+              <h3 className="text-sm font-black text-slate-850 dark:text-slate-200 mb-4 uppercase tracking-wider flex items-center justify-between">
+                <span className="flex items-center gap-2">
+                  <Bell className="w-4.5 h-4.5 text-emerald-500" /> AI Notifications
+                </span>
+                {deadlineReminders.length > 0 && (
+                  <span className="text-[10px] px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-600 dark:text-amber-400 font-extrabold">
+                    {deadlineReminders.length} Deadlines
+                  </span>
+                )}
               </h3>
-              <div className="space-y-3 flex-grow overflow-y-auto pr-1">
-                {notifications.length > 0 ? (
-                  notifications.map((n, idx) => {
-                    const Icon = n.icon;
-                    const alertColors = 
-                      n.type === 'warning' ? 'bg-rose-500/10 text-rose-500 border-rose-500/25' :
-                      n.type === 'missing' ? 'bg-amber-500/10 text-amber-500 border-amber-500/25' :
-                      n.type === 'success' ? 'bg-emerald-500/10 text-emerald-500 border-emerald-500/25' :
-                      'bg-sky-500/10 text-sky-500 border-sky-500/25';
 
-                    return (
-                      <div key={idx} className={`p-3 rounded-xl border ${alertColors} flex items-center gap-2 text-xs font-bold leading-normal animate-slide-up`}>
-                        <Icon className="w-4 h-4 shrink-0" />
-                        <span>{n.text}</span>
+              <div className="space-y-3 flex-grow overflow-y-auto pr-1">
+                {/* 1. Dedicated Scholarship Deadline Reminder UI Cards */}
+                {deadlineReminders.map((d, idx) => (
+                  <div
+                    key={`dl-${idx}`}
+                    className={`p-3.5 rounded-2xl border transition-all animate-slide-up ${
+                      d.isExpired
+                        ? 'border-rose-500/30 bg-rose-500/10 dark:bg-rose-950/20 text-slate-850 dark:text-slate-200'
+                        : d.days <= 1
+                        ? 'border-rose-500/40 bg-rose-500/10 dark:bg-rose-950/20 text-slate-850 dark:text-slate-200'
+                        : 'border-amber-500/30 bg-amber-500/10 dark:bg-amber-950/20 text-slate-850 dark:text-slate-200'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between">
+                      <div className="flex items-center gap-1.5 text-xs font-black text-amber-600 dark:text-amber-400 uppercase tracking-wide">
+                        <Bell className="w-4 h-4 animate-bounce shrink-0" />
+                        <span>Scholarship Deadline Reminder</span>
                       </div>
-                    );
-                  })
-                ) : (
-                  <div className="text-center text-slate-500 py-10 text-xs">
-                    No active notifications.
+                      <span
+                        className={`text-[10px] font-extrabold px-2 py-0.5 rounded-full ${
+                          d.isExpired
+                            ? 'bg-rose-500/20 text-rose-600 dark:text-rose-400'
+                            : d.days <= 1
+                            ? 'bg-rose-500/20 text-rose-600 dark:text-rose-400'
+                            : 'bg-amber-500/20 text-amber-600 dark:text-amber-400'
+                        }`}
+                      >
+                        {d.isExpired ? 'Expired' : d.days === 1 ? 'Tomorrow!' : `${d.days} days left`}
+                      </span>
+                    </div>
+
+                    <p className="text-xs font-bold text-slate-900 dark:text-white mt-1.5 line-clamp-1">
+                      {d.name}{' '}
+                      {d.isExpired
+                        ? 'deadline has passed.'
+                        : `deadline is in ${d.days} ${d.days === 1 ? 'day' : 'days'}.`}
+                    </p>
+
+                    <div className="mt-2.5 pt-2 border-t border-amber-500/20 dark:border-amber-500/10 flex items-center justify-between text-xs">
+                      <div>
+                        <span className="text-[10px] text-slate-400 uppercase font-semibold block">Deadline:</span>
+                        <strong className="text-slate-700 dark:text-slate-300 font-bold">{d.deadline}</strong>
+                      </div>
+                      <button
+                        onClick={() => navigate('/dashboard/recommendations')}
+                        className="px-3 py-1.5 rounded-xl text-xs font-bold bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-600 hover:to-orange-600 text-white shadow-sm shadow-amber-500/20 transition-all flex items-center gap-1 cursor-pointer"
+                      >
+                        <span>View Scholarship</span>
+                        <ArrowRight className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
                   </div>
+                ))}
+
+                {/* 2. System and Verification Alerts */}
+                {notifications.map((n, idx) => {
+                  const Icon = n.icon;
+                  const alertColors =
+                    n.type === 'warning'
+                      ? 'bg-rose-500/10 text-rose-500 border-rose-500/25'
+                      : n.type === 'missing'
+                      ? 'bg-amber-500/10 text-amber-500 border-amber-500/25'
+                      : n.type === 'success'
+                      ? 'bg-emerald-500/10 text-emerald-500 border-emerald-500/25'
+                      : 'bg-sky-500/10 text-sky-500 border-sky-500/25';
+
+                  return (
+                    <div
+                      key={idx}
+                      className={`p-3 rounded-xl border ${alertColors} flex items-center gap-2 text-xs font-bold leading-normal animate-slide-up`}
+                    >
+                      <Icon className="w-4 h-4 shrink-0" />
+                      <span>{n.text}</span>
+                    </div>
+                  );
+                })}
+
+                {deadlineReminders.length === 0 && notifications.length === 0 && (
+                  <div className="text-center text-slate-500 py-10 text-xs">No active notifications.</div>
                 )}
               </div>
             </GlassCard>

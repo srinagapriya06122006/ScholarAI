@@ -11,6 +11,20 @@ class User(Base):
     email = Column(String(255), unique=True, index=True, nullable=False)
     password = Column(String(255), nullable=False)
     role = Column(String(50), default="student", nullable=True)
+    is_email_verified = Column(Boolean, default=False, nullable=True)
+
+class EmailOTP(Base):
+    __tablename__ = "email_otps"
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    email = Column(String(255), index=True, nullable=False)
+    otp_hash = Column(String(255), nullable=False)
+    attempts = Column(Integer, default=0)
+    max_attempts = Column(Integer, default=5)
+    is_used = Column(Boolean, default=False)
+    expires_at = Column(DateTime, nullable=False)
+    created_at = Column(DateTime, default=func.now())
+    ip_address = Column(String(100), nullable=True)
 
 class UserProfile(Base):
     __tablename__ = "user_profiles"
@@ -91,6 +105,7 @@ class Scholarship(Base):
     deadline = Column(String(50), nullable=False)
     official_url = Column(String(500), nullable=True)
     notes = Column(Text, nullable=True)
+    status = Column(String(50), default="ACTIVE", nullable=True) # ACTIVE, EXPIRING_SOON, EXPIRED
 
     requirements = relationship("ScholarshipRequirement", back_populates="scholarship", cascade="all, delete-orphan")
     id = synonym("s_no")
@@ -193,5 +208,39 @@ class AgentDecisionLog(Base):
     created_at = Column(DateTime, default=func.now())
 
 
+class Notification(Base):
+    __tablename__ = "notifications"
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    scholarship_id = Column(Integer, ForeignKey("scholarships.s_no", ondelete="CASCADE"), nullable=True)
+    title = Column(String(150), nullable=True)
+    notification_type = Column(String(50), nullable=True) # DEADLINE_7_DAYS, DEADLINE_3_DAYS, DEADLINE_1_DAY, EXPIRED
+    message = Column(Text, nullable=False)
+    is_read = Column(Boolean, default=False)
+    sent_at = Column(DateTime, default=func.now())
+    status = Column(String(50), default="SENT") # SENT, FAILED
+    created_at = Column(DateTime, default=func.now())
+
+    user = relationship("User")
+    scholarship = relationship("Scholarship")
 
 
+class ScholarshipVerificationAudit(Base):
+    __tablename__ = "scholarship_verification_audits"
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    run_id = Column(String(64), index=True, nullable=False)
+    scholarship_id = Column(Integer, ForeignKey("scholarships.s_no", ondelete="CASCADE"), nullable=False)
+    requirement_name = Column(String(128), nullable=False)
+    database_value = Column(Text, nullable=True)
+    extracted_value = Column(Text, nullable=True)
+    status = Column(String(32), nullable=False)  # VERIFIED, MISMATCH, UNVERIFIED, MANUAL_REVIEW_REQUIRED, NOT_APPLICABLE
+    evidence_text = Column(Text, nullable=True)
+    source_url = Column(String(500), nullable=True)
+    source_type = Column(String(64), nullable=True)  # OFFICIAL_GOVERNMENT, OFFICIAL_PROVIDER, AGGREGATOR_PORTAL
+    search_query = Column(String(500), nullable=True)
+    confidence_score = Column(Float, default=0.0)
+    verified_at = Column(DateTime, default=func.now())
+
+    scholarship = relationship("Scholarship")

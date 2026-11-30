@@ -257,13 +257,28 @@ export const AssistantPage = () => {
                 let listItems = [];
                 let inList = false;
 
+                const renderInlineFormatting = (text) => {
+                  if (!text || typeof text !== 'string') return text;
+                  const parts = text.split(/(\*\*[^*]+\*\*)/g);
+                  return parts.map((part, i) => {
+                    if (part.startsWith('**') && part.endsWith('**') && part.length > 4) {
+                      return (
+                        <strong key={i} className="font-black text-slate-950 dark:text-white">
+                          {part.slice(2, -2)}
+                        </strong>
+                      );
+                    }
+                    return <React.Fragment key={i}>{part}</React.Fragment>;
+                  });
+                };
+
                 const renderTable = (headers, rows, key) => (
                   <div key={key} className="my-3 overflow-x-auto rounded-xl border border-slate-300/80 dark:border-white/10 shadow-sm">
                     <table className="w-full text-[11px] text-left border-collapse bg-slate-50 dark:bg-slate-950/60">
                       <thead>
                         <tr className="bg-slate-200/90 dark:bg-slate-900/80 text-slate-900 dark:text-sky-200 border-b border-slate-300 dark:border-white/10">
                           {headers.map((h, i) => (
-                            <th key={i} className="px-3 py-2 font-black uppercase tracking-wider">{h}</th>
+                            <th key={i} className="px-3 py-2 font-black uppercase tracking-wider">{renderInlineFormatting(h)}</th>
                           ))}
                         </tr>
                       </thead>
@@ -271,7 +286,7 @@ export const AssistantPage = () => {
                         {rows.map((row, rowIndex) => (
                           <tr key={rowIndex} className="border-b border-slate-200 dark:border-white/5 hover:bg-slate-100 dark:hover:bg-white/5 transition-colors">
                             {row.map((cell, cellIndex) => (
-                              <td key={cellIndex} className="px-3 py-2 font-bold text-slate-900 dark:text-slate-100">{cell}</td>
+                              <td key={cellIndex} className="px-3 py-2 font-bold text-slate-900 dark:text-slate-100">{renderInlineFormatting(cell)}</td>
                             ))}
                           </tr>
                         ))}
@@ -281,17 +296,17 @@ export const AssistantPage = () => {
                 );
 
                 const renderList = (items, key) => (
-                  <ul key={key} className="my-2.5 space-y-2 text-slate-900 dark:text-slate-100 font-bold text-xs list-none pl-1">
+                  <ul key={key} className="my-2.5 space-y-2 text-slate-900 dark:text-slate-100 font-medium text-xs list-none pl-1">
                     {items.map((it, i) => {
                       // Support red/yellow status indicator dots
                       let dotColor = "bg-amber-500";
-                      if (it.toLowerCase().includes('sona') || it.toLowerCase().includes('deadline is 2026-08-25') || it.toLowerCase().includes('red')) {
+                      if (it.toLowerCase().includes('sona') || it.toLowerCase().includes('deadline is 2026-08-25') || it.toLowerCase().includes('red') || it.toLowerCase().includes('mismatch') || it.toLowerCase().includes('urgent')) {
                         dotColor = "bg-rose-500";
                       }
                       return (
                         <li key={i} className="flex items-start gap-2.5 leading-relaxed">
                           <span className={`w-2 h-2 rounded-full ${dotColor} shrink-0 mt-1.5`}></span>
-                          <span>{it}</span>
+                          <span>{renderInlineFormatting(it)}</span>
                         </li>
                       );
                     })}
@@ -342,10 +357,10 @@ export const AssistantPage = () => {
                     continue;
                   }
 
-                  // Bullet Lists
-                  if (line.startsWith('-') || line.startsWith('•') || line.startsWith('*')) {
+                  // Bullet Lists (do NOT treat **bold** headings as * bullets)
+                  if (/^([-•]|\*(?!\*))\s*/.test(line)) {
                     inList = true;
-                    const cleanText = line.replace(/^[-•*]\s*/, '');
+                    const cleanText = line.replace(/^([-•]|\*)\s*/, '');
                     listItems.push(cleanText);
                     continue;
                   } else {
@@ -422,8 +437,8 @@ export const AssistantPage = () => {
                   // Default text paragraph
                   if (line !== '') {
                     bodyElements.push(
-                      <p key={`text-${idx}`} className="text-slate-900 dark:text-slate-100 font-bold text-xs leading-relaxed">
-                        {line}
+                      <p key={`text-${idx}`} className="text-slate-900 dark:text-slate-100 font-medium text-xs leading-relaxed">
+                        {renderInlineFormatting(line)}
                       </p>
                     );
                   }

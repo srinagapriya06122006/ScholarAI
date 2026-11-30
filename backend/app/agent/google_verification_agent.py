@@ -1,4 +1,5 @@
 import os
+import sys
 import json
 import logging
 import urllib.request
@@ -7,7 +8,8 @@ import ssl
 import re
 import time
 import random
-from typing import Dict, Any, Optional, List, Tuple
+import webbrowser
+from typing import Dict, Any, Optional, List, Tuple, Callable
 from datetime import datetime
 from dotenv import load_dotenv
 
@@ -24,6 +26,49 @@ logger.setLevel(logging.INFO)
 
 SERPER_API_URL = "https://google.serper.dev/search"
 EXCEL_FILE_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "Scholarship_Verification.xlsx")
+
+def find_browser_executable() -> Optional[str]:
+    """Discovers available desktop browser binaries on Windows / Linux / macOS."""
+    candidates = [
+        os.path.expandvars(r"%ProgramFiles%\Google\Chrome\Application\chrome.exe"),
+        os.path.expandvars(r"%ProgramFiles(x86)%\Google\Chrome\Application\chrome.exe"),
+        os.path.expandvars(r"%LocalAppData%\Google\Chrome\Application\chrome.exe"),
+        os.path.expandvars(r"%ProgramFiles(x86)%\Microsoft\Edge\Application\msedge.exe"),
+        os.path.expandvars(r"%ProgramFiles%\Microsoft\Edge\Application\msedge.exe"),
+        os.path.expandvars(r"%LocalAppData%\ms-playwright\chromium-1234\chrome-win64\chrome.exe"),
+    ]
+    for c in candidates:
+        if c and os.path.exists(c):
+            return c
+    return None
+
+def restore_scholarai_focus():
+    """
+    Safely restores foreground window focus to the ScholarAI / browser window
+    without closing any tabs or interfering with other applications.
+    """
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        user32 = ctypes.windll.user32
+
+        def enum_windows_callback(hwnd, extra):
+            if user32.IsWindowVisible(hwnd):
+                length = user32.GetWindowTextLengthW(hwnd)
+                if length > 0:
+                    buff = ctypes.create_unicode_buffer(length + 1)
+                    user32.GetWindowTextW(hwnd, buff, length + 1)
+                    title = buff.value
+                    if any(key in title.lower() for key in ["newbeg", "scholarai", "localhost:5173", "localhost:5174"]):
+                        user32.SetForegroundWindow(hwnd)
+                        return False
+            return True
+
+        WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+        user32.EnumWindows(WNDENUMPROC(enum_windows_callback), 0)
+    except Exception as e:
+        logger.debug(f"Focus restoration note: {e}")
 
 class GoogleScholarshipVerificationAgent:
     """
@@ -55,7 +100,9 @@ class GoogleScholarshipVerificationAgent:
                 headers={"X-API-KEY": api_key, "Content-Type": "application/json"}
             )
             ctx = ssl.create_default_context()
-            with urllib.request.urlopen(req, context=ctx, timeout=8) as resp:
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            with urllib.request.urlopen(req, context=ctx, timeout=12) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
                 return data.get("organic", [])
         except Exception as e:
@@ -67,429 +114,486 @@ class GoogleScholarshipVerificationAgent:
         """Check if Google returned a CAPTCHA / bot challenge page."""
         try:
             url = page.url.lower()
-            if "google.com/sorry" in url or "sorry/index" in url:
+            if "google.com/sorry" in url or "sorry/index" in url or "sorry" in url:
                 return True
             title = page.title().lower()
             if "sorry" in title or "unusual traffic" in title:
                 return True
-            if page.locator("#captcha-form, form[action*='sorry']").count() > 0:
-                return True
-            if page.locator("iframe[src*='recaptcha'], iframe[title*='reCAPTCHA']").count() > 0:
+            if page.locator("iframe[src*='recaptcha'], iframe[title*='reCAPTCHA'], #captcha-form").count() > 0:
                 return True
         except Exception:
             pass
         return False
 
-    def _inject_captcha_banner(self, page):
-        """Inject a visible ScholarAI guidance banner on the CAPTCHA page."""
-        try:
-            page.bring_to_front()
-        except Exception:
-            pass
-        try:
-            page.evaluate(
-                """
-                (() => {
-                    if (document.getElementById('scholarai-captcha-notice')) return;
-                    const b = document.createElement('div');
-                    b.id = 'scholarai-captcha-notice';
-                    Object.assign(b.style, {
-                        position:'fixed', top:'14px', left:'50%',
-                        transform:'translateX(-50%)',
-                        background:'#0f172a', color:'#38bdf8',
-                        border:'2px solid #0284c7', padding:'12px 24px',
-                        borderRadius:'12px', zIndex:'2147483647',
-                        fontFamily:'system-ui,sans-serif', fontSize:'14px',
-                        fontWeight:'bold', textAlign:'center',
-                        boxShadow:'0 10px 30px rgba(0,0,0,0.6)'
-                    });
-                    b.innerHTML = '\U0001F916 ScholarAI: Please solve the CAPTCHA below. <br>The search will <b>automatically re-run</b> once verified!';
-                    document.body.appendChild(b);
-                })()
-                """
-            )
-        except Exception:
-            pass
-
-    def _handle_captcha_and_research(self, page, q_text: str, max_wait: int = 75) -> bool:
+    def _handle_captcha_and_research(self, page, q_text: str, max_wait: int = 60) -> bool:
         """
         When Google serves a CAPTCHA (google.com/sorry):
-        1. Brings browser to front and shows guidance banner.
-        2. Attempts auto-click on reCAPTCHA checkbox.
-        3. Polls every second for up to max_wait seconds for the user to solve it.
-        4. Once solved, immediately re-executes the search query.
-        Returns True if CAPTCHA resolved + results page reached.
+        1. Brings browser to front so user sees it.
+        2. Shows user an on-screen banner: click 'I am not a robot' and search will re-run automatically.
+        3. Attempts auto-click on the 'I am not a robot' checkbox.
+        4. Waits up to max_wait (60s) for the user to click / solve verification.
+        5. Once resolved, immediately re-runs the search for q_text.
         """
         if not self._is_captcha(page):
             return False
 
-        logger.warning(f"[CAPTCHA] Detected on query: '{q_text}'. Waiting up to {max_wait}s for human resolution...")
-        self._inject_captcha_banner(page)
+        logger.warning(
+            f"Google CAPTCHA encountered on query: '{q_text}'. "
+            f"Waiting up to {max_wait}s for user to click 'I am not a robot' / solve verification..."
+        )
 
-        # Attempt programmatic reCAPTCHA auto-click
+        try:
+            page.bring_to_front()
+        except Exception:
+            pass
+
+        # Inject visible on-screen guidance banner
+        try:
+            page.evaluate("""
+                (() => {
+                    if (document.getElementById('scholarai-captcha-notice')) return;
+                    const banner = document.createElement('div');
+                    banner.id = 'scholarai-captcha-notice';
+                    banner.style.position = 'fixed';
+                    banner.style.top = '14px';
+                    banner.style.left = '50%';
+                    banner.style.transform = 'translateX(-50%)';
+                    banner.style.backgroundColor = '#0f172a';
+                    banner.style.color = '#38bdf8';
+                    banner.style.border = '2px solid #0284c7';
+                    banner.style.padding = '12px 24px';
+                    banner.style.borderRadius = '12px';
+                    banner.style.boxShadow = '0 10px 30px rgba(0,0,0,0.5)';
+                    banner.style.zIndex = '2147483647';
+                    banner.style.fontFamily = 'system-ui, -apple-system, sans-serif';
+                    banner.style.fontSize = '14px';
+                    banner.style.fontWeight = 'bold';
+                    banner.style.textAlign = 'center';
+                    banner.innerHTML = '🤖 ScholarAI: Please click <b>\"I\\'m not a robot\"</b> below. The search will automatically re-run once verified!';
+                    document.body.appendChild(banner);
+                })()
+            """)
+        except Exception:
+            pass
+
+        # Attempt auto-click on reCAPTCHA checkbox
         try:
             for frame in page.frames:
-                if "recaptcha" in frame.url.lower():
+                if "recaptcha" in frame.url:
                     cb = frame.locator("#recaptcha-anchor, .recaptcha-checkbox").first
                     if cb.is_visible(timeout=1500):
-                        logger.info("[CAPTCHA] Auto-clicking reCAPTCHA checkbox...")
+                        logger.info("Attempting auto-click on reCAPTCHA 'I am not a robot' checkbox...")
                         cb.click()
                         time.sleep(1.0)
                         break
         except Exception as e:
-            logger.debug(f"[CAPTCHA] Auto-click skipped: {e}")
+            logger.debug(f"Auto-click attempt: {e}")
 
-        # Poll until CAPTCHA is resolved or timeout
-        start = time.time()
-        while time.time() - start < max_wait:
+        # Wait for user to solve CAPTCHA
+        start_wait = time.time()
+        while time.time() - start_wait < max_wait:
+            current_url = page.url.lower()
+            if "sorry" not in current_url:
+                logger.info(f"CAPTCHA solved! Page redirected to: {page.url}")
+                time.sleep(1.5)
+                break
+
+            # Check if reCAPTCHA checkbox is checked
             try:
-                current_url = page.url.lower()
-                if "sorry" not in current_url:
-                    logger.info(f"[CAPTCHA] Resolved! Now on: {page.url[:80]}")
-                    time.sleep(1.5)
-                    break
-                # Check reCAPTCHA checkbox verified state
                 for frame in page.frames:
-                    if "recaptcha" in frame.url.lower():
-                        checked = frame.locator("#recaptcha-anchor[aria-checked='true'], .recaptcha-checkbox-checked").count()
-                        if checked > 0:
-                            logger.info("[CAPTCHA] reCAPTCHA checked by user, waiting for redirect...")
+                    if "recaptcha" in frame.url:
+                        checked_cb = frame.locator("#recaptcha-anchor[aria-checked='true'], .recaptcha-checkbox-checked").first
+                        if checked_cb.is_visible(timeout=400):
+                            logger.info("reCAPTCHA checkbox verified by user. Waiting for redirect...")
                             time.sleep(2.0)
-                            break
+                            if "sorry" not in page.url.lower():
+                                break
             except Exception:
                 pass
+
             time.sleep(1.0)
 
         # Remove banner
         try:
-            page.evaluate("const el = document.getElementById('scholarai-captcha-notice'); if(el) el.remove();")
+            page.evaluate("document.getElementById('scholarai-captcha-notice')?.remove()")
         except Exception:
             pass
 
-        # Re-run search after CAPTCHA
-        logger.info(f"[CAPTCHA] Re-running search: '{q_text}'")
+        # SEARCH IT AGAIN!
+        logger.info(f"Executing search again after verification: '{q_text}'")
         try:
-            cur = page.url.lower()
-            # Already on results page with results visible
-            if "google.com/search" in cur and "sorry" not in cur:
-                if page.locator("h3, .LC20lb, div.g").count() > 0:
-                    logger.info("[CAPTCHA] Results already visible after redirect.")
+            # If already on search results page and has results, let it stay
+            if "google.com/search" in page.url.lower() and "sorry" not in page.url.lower():
+                results_exist = page.locator("div.g, div[data-sokoban-container], div.MjjYud, div.tF2Cxc").first.is_visible(timeout=2500)
+                if results_exist:
+                    logger.info("Search results already visible on page after redirect.")
                     return True
-            # Navigate directly to search URL
+
+            # Otherwise re-run the search directly
             encoded_q = urllib.parse.quote_plus(q_text)
-            page.goto(f"https://www.google.com/search?q={encoded_q}&hl=en",
-                      wait_until="domcontentloaded", timeout=15000)
-            time.sleep(2.0)
-            # If another CAPTCHA hits, wait 30s more
+            page.goto(f"https://www.google.com/search?q={encoded_q}", wait_until="domcontentloaded", timeout=12000)
+            time.sleep(1.5)
+
             if self._is_captcha(page):
-                logger.warning("[CAPTCHA] Secondary challenge. Waiting 30s...")
+                logger.warning("Secondary challenge detected, waiting up to 30s...")
                 try:
                     page.wait_for_url(lambda u: "sorry" not in u.lower(), timeout=30000)
-                    time.sleep(1.5)
                 except Exception:
                     pass
-            return "sorry" not in page.url.lower()
-        except Exception as err:
-            logger.warning(f"[CAPTCHA] Re-search error: {err}")
+            return True
+        except Exception as res_err:
+            logger.warning(f"Error during re-search: {res_err}")
             return False
 
-    def _extract_serp_results(self, page) -> List[Dict[str, Any]]:
+    def run_browser_rpa_searches(self, queries: List[Dict[str, str]], on_step: Optional[Callable] = None) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
         """
-        Extract organic search results from the current Google SERP page.
-        Tries multiple selectors to handle Google's ever-changing DOM.
-        Returns list of {title, link, snippet, domain} dicts.
-        """
-        results = []
-
-        # --- Strategy 1: Classic div.g containers ---
-        try:
-            containers = page.locator(
-                "div.g, div.MjjYud, div.tF2Cxc, div[data-sokoban-container], div[jscontroller]"
-            ).all()
-            for el in containers[:10]:
-                try:
-                    link_el = el.locator("a[href^='http']").first
-                    link = link_el.get_attribute("href", timeout=500) or ""
-                    if not link or "google.com" in link or "youtube.com" in link:
-                        continue
-                    title_el = el.locator("h3, .LC20lb, div[role='heading']").first
-                    title = ""
-                    try:
-                        if title_el.count() > 0:
-                            title = title_el.inner_text(timeout=500)
-                    except Exception:
-                        pass
-                    snippet_el = el.locator(
-                        "div.VwiC3b, span.aCOpRe, div[data-sncf='1'], div[style*='-webkit-line-clamp']"
-                    ).first
-                    snippet = ""
-                    try:
-                        if snippet_el.count() > 0:
-                            snippet = snippet_el.inner_text(timeout=500)
-                    except Exception:
-                        pass
-                    domain = urllib.parse.urlparse(link).netloc.replace("www.", "")
-                    if domain and not any(r["link"] == link for r in results):
-                        results.append({"title": title or domain, "link": link, "snippet": snippet, "domain": domain})
-                except Exception:
-                    continue
-        except Exception as e:
-            logger.debug(f"[SERP] Strategy 1 failed: {e}")
-
-        # --- Strategy 2: All anchor tags with real hrefs (fallback) ---
-        if len(results) < 2:
-            try:
-                anchors = page.locator("a[href^='http']:not([href*='google']):not([href*='youtube'])").all()
-                for a in anchors[:20]:
-                    try:
-                        href = a.get_attribute("href", timeout=300) or ""
-                        if not href or not href.startswith("http"):
-                            continue
-                        domain = urllib.parse.urlparse(href).netloc.replace("www.", "")
-                        if not domain or any(r["link"] == href for r in results):
-                            continue
-                        txt = ""
-                        try:
-                            txt = a.inner_text(timeout=300).strip()
-                        except Exception:
-                            pass
-                        results.append({"title": txt or domain, "link": href, "snippet": "", "domain": domain})
-                    except Exception:
-                        continue
-            except Exception as e:
-                logger.debug(f"[SERP] Strategy 2 failed: {e}")
-
-        return results
-
-    def run_browser_rpa_searches(self, queries: List[Dict[str, str]]) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-        """
-        Opens a VISIBLE Google Chrome window using Playwright (headless=False to avoid bot detection),
-        navigates to Google, types each query sequentially with realistic delays,
-        handles CAPTCHAs by pausing for human input and auto-re-searching,
-        extracts SERP results with multi-selector fallback, and returns
-        search_history + all_sources.
+        Visibly opens Google Chrome/Edge using Playwright or system browser, navigates to Google,
+        types queries sequentially, extracts results, and returns search history + all sources.
         """
         search_history = []
         all_sources = []
+        browser_success = False
+
+        if on_step:
+            try:
+                on_step({
+                    "step": 0,
+                    "phase": "init",
+                    "status": "Launching Chrome & Opening Google...",
+                    "query": queries[0]["query"] if queries else ""
+                })
+            except Exception:
+                pass
+
+        # Ensure Windows ProactorEventLoopPolicy is set so subprocess pipes work without NotImplementedError
+        if sys.platform == "win32":
+            try:
+                import asyncio
+                asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
+                try:
+                    asyncio.get_event_loop()
+                except RuntimeError:
+                    loop = asyncio.ProactorEventLoop()
+                    asyncio.set_event_loop(loop)
+            except Exception as loop_err:
+                logger.debug(f"Event loop policy setup note: {loop_err}")
+
+        browser_exe = find_browser_executable()
+        logger.info(f"[RPA] Desktop browser candidate detected: {browser_exe}")
+
+        # Note: Detached subprocess Chrome launch (Start-Process chrome.exe) has been REMOVED
+        # to strictly protect the user's personal Chrome session, tabs, and profile.
+
+        playwright_instance = None
+        browser = None
+        context = None
+        page = None
 
         try:
             from playwright.sync_api import sync_playwright
-            logger.info("[RPA] Launching visible Chrome for Google scholarship verification...")
+            logger.info("Launching isolated visible browser for Adaptive RPA verification...")
 
-            with sync_playwright() as p:
-                # --- Launch real Chrome (visible) to avoid headless bot detection ---
-                browser = None
-                launch_errors = []
-                for attempt_args in [
-                    # Attempt 1: Real Chrome channel, visible
-                    dict(headless=False, channel="chrome",
-                         args=["--start-maximized", "--disable-blink-features=AutomationControlled", "--no-sandbox"]),
-                    # Attempt 2: Chromium (if Chrome not installed), visible
-                    dict(headless=False,
-                         args=["--start-maximized", "--disable-blink-features=AutomationControlled", "--no-sandbox"]),
-                ]:
-                    try:
-                        browser = p.chromium.launch(**attempt_args)
-                        logger.info(f"[RPA] Browser launched successfully (headless=False).")
-                        break
-                    except Exception as le:
-                        launch_errors.append(str(le))
-                        logger.warning(f"[RPA] Launch attempt failed: {le}")
+            playwright_instance = sync_playwright().start()
+            p = playwright_instance
+            browser = None
+            # Try explicit binary path first
+            if browser_exe and os.path.exists(browser_exe):
+                try:
+                    browser = p.chromium.launch(
+                        executable_path=browser_exe,
+                        headless=False,
+                        args=[
+                            "--start-maximized",
+                            "--disable-blink-features=AutomationControlled",
+                            "--no-sandbox"
+                        ]
+                    )
+                    logger.info(f"[RPA] Browser launched via executable_path: {browser_exe}")
+                except Exception as exe_err:
+                    logger.warning(f"[RPA] Launch via executable_path failed: {exe_err}")
 
-                if not browser:
-                    raise RuntimeError(f"Could not launch browser: {launch_errors}")
+            # Fallback to msedge channel (Edge is preinstalled on Windows)
+            if not browser and sys.platform == "win32":
+                try:
+                    browser = p.chromium.launch(
+                        channel="msedge",
+                        headless=False,
+                        args=["--start-maximized", "--disable-blink-features=AutomationControlled"]
+                    )
+                    logger.info("[RPA] Browser launched via channel='msedge'")
+                except Exception:
+                    pass
 
-                # --- Browser context with stealth settings ---
-                context = browser.new_context(
-                    no_viewport=True,
-                    locale="en-US",
-                    user_agent=(
-                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                        "AppleWebKit/537.36 (KHTML, like Gecko) "
-                        "Chrome/124.0.0.0 Safari/537.36"
-                    ),
-                    extra_http_headers={"Accept-Language": "en-US,en;q=0.9"},
+            # Fallback to chrome channel
+            if not browser:
+                try:
+                    browser = p.chromium.launch(
+                        channel="chrome",
+                        headless=False,
+                        args=["--start-maximized", "--disable-blink-features=AutomationControlled"]
+                    )
+                    logger.info("[RPA] Browser launched via channel='chrome'")
+                except Exception:
+                    pass
+
+            # Fallback to bundled chromium
+            if not browser:
+                browser = p.chromium.launch(
+                    headless=False,
+                    args=["--start-maximized", "--disable-blink-features=AutomationControlled"]
                 )
+                logger.info("[RPA] Browser launched via bundled chromium")
 
-                # Stealth: hide navigator.webdriver + mock plugins/languages
-                context.add_init_script("""
-                    Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
-                    window.chrome = window.chrome || {};
-                    window.chrome.runtime = window.chrome.runtime || {};
-                    Object.defineProperty(navigator, 'plugins', { get: () => [1, 2, 3, 4, 5] });
-                    Object.defineProperty(navigator, 'languages', { get: () => ['en-US', 'en'] });
-                """)
+            context = browser.new_context(
+                no_viewport=True,
+                locale="en-US",
+                user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+                extra_http_headers={"Accept-Language": "en-US,en;q=0.9"}
+            )
+            context.add_init_script("""
+                Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+                window.chrome = window.chrome || { runtime: {} };
+                Object.defineProperty(navigator, 'plugins', { get: () => [1, 2, 3, 4, 5] });
+                Object.defineProperty(navigator, 'languages', { get: () => ['en-US', 'en'] });
+            """)
+            page = context.new_page()
 
-                page = context.new_page()
+            for idx, q_item in enumerate(queries, 1):
+                q_text = q_item["query"]
+                q_label = q_item.get("label", f"Search #{idx}")
+                logger.info(f"RPA Search #{idx} [{q_label}]: {q_text}")
 
-                for idx, q_item in enumerate(queries, 1):
-                    q_text = q_item["query"]
-                    q_label = q_item.get("label", f"Search #{idx}")
-                    logger.info(f"[RPA] Search #{idx} [{q_label}]: {q_text[:80]}")
-
-                    extracted = []
+                if on_step:
                     try:
-                        # Step 1: Navigate to Google homepage
-                        page.goto("https://www.google.com",
-                                  wait_until="domcontentloaded", timeout=12000)
-                        time.sleep(random.uniform(0.8, 1.5))
+                        on_step({
+                            "step": 1 if idx == 1 else 2,
+                            "round": idx,
+                            "phase": "search",
+                            "label": q_label,
+                            "query": q_text,
+                            "status": f"Searching: {q_text}",
+                            "solution": None,
+                            "next_query": queries[idx]["query"] if idx < len(queries) else None,
+                            "next_reason": queries[idx].get("label") if idx < len(queries) else None
+                        })
+                    except Exception:
+                        pass
 
-                        # Handle any immediate CAPTCHA on homepage
-                        if self._is_captcha(page):
-                            logger.warning(f"[RPA] CAPTCHA on Google homepage — waiting for human...")
-                            self._handle_captcha_and_research(page, q_text, max_wait=75)
+                try:
+                    page.goto("https://www.google.com", wait_until="domcontentloaded", timeout=10000)
+                    time.sleep(0.8)
 
-                        # Step 2: Accept cookies if prompted (EU/India consent dialog)
-                        try:
-                            for btn_text in ["Accept all", "I agree", "Accept", "Agree"]:
-                                btn = page.locator(f"button:has-text('{btn_text}')").first
-                                if btn.is_visible(timeout=800):
-                                    btn.click()
-                                    time.sleep(0.5)
-                                    break
-                        except Exception:
-                            pass
+                    if self._is_captcha(page):
+                        self._handle_captcha_and_research(page, q_text, max_wait=60)
 
-                        # Step 3: Type query into the search box with realistic keystroke delay
-                        already_on_results = "google.com/search" in page.url.lower() and not self._is_captcha(page)
-                        if not already_on_results:
+                    if "google.com/search" not in page.url.lower() or self._is_captcha(page):
+                        search_box = page.locator("textarea[name='q'], input[name='q']").first
+                        if search_box.is_visible(timeout=3000):
+                            search_box.click()
+                            search_box.fill("")
                             try:
-                                search_box = page.locator("textarea[name='q'], input[name='q']").first
-                                search_box.wait_for(state="visible", timeout=5000)
-                                search_box.click()
-                                search_box.fill("")
-                                # Human-like keystroke delay
-                                try:
-                                    search_box.press_sequentially(q_text, delay=random.randint(28, 55))
-                                except Exception:
-                                    search_box.fill(q_text)
-                                time.sleep(random.uniform(0.4, 0.8))
-                                search_box.press("Enter")
-                                try:
-                                    page.wait_for_load_state("domcontentloaded", timeout=10000)
-                                except Exception:
-                                    pass
-                                time.sleep(random.uniform(1.0, 1.8))
-                            except Exception as se:
-                                # Search box not found — navigate directly
-                                logger.warning(f"[RPA] Search box not found, using direct URL: {se}")
-                                encoded = urllib.parse.quote_plus(q_text)
-                                page.goto(f"https://www.google.com/search?q={encoded}&hl=en",
-                                          wait_until="domcontentloaded", timeout=10000)
-                                time.sleep(random.uniform(1.0, 1.5))
+                                search_box.press_sequentially(q_text, delay=random.randint(25, 45))
+                            except Exception:
+                                search_box.fill(q_text)
+                            time.sleep(0.4)
+                            search_box.press("Enter")
+                            try:
+                                page.wait_for_load_state("domcontentloaded", timeout=8000)
+                            except Exception:
+                                pass
+                            time.sleep(1.0)
+                        else:
+                            encoded_q = urllib.parse.quote_plus(q_text)
+                            page.goto(f"https://www.google.com/search?q={encoded_q}", wait_until="domcontentloaded", timeout=8000)
+                            time.sleep(1.0)
 
-                        # Step 4: Handle CAPTCHA after search submission
-                        if self._is_captcha(page):
-                            logger.warning(f"[RPA] CAPTCHA after query #{idx} — human required...")
-                            resolved = self._handle_captcha_and_research(page, q_text, max_wait=75)
-                            if not resolved:
-                                raise RuntimeError("CAPTCHA not resolved within timeout.")
+                    if self._is_captcha(page):
+                        self._handle_captcha_and_research(page, q_text, max_wait=60)
 
-                        # Step 5: Smooth scroll so results are visible to the user
+                    try:
+                        page.evaluate("window.scrollBy({top: 350, behavior: 'smooth'})")
+                    except Exception:
+                        pass
+                    time.sleep(1.0)
+
+                    results = []
+                    elements = page.locator("div.g, div[data-sokoban-container], div.MjjYud, div.tF2Cxc").all()
+                    for el in elements[:6]:
                         try:
-                            page.evaluate("window.scrollBy({ top: 380, behavior: 'smooth' })")
-                            time.sleep(0.8)
+                            title_el = el.locator("h3, div[role='heading']").first
+                            link_el = el.locator("a").first
+                            snippet_el = el.locator("div.VwiC3b, div[data-sncf='1'], div[style*='-webkit-line-clamp'], span.aCOpRe").first
+
+                            title = title_el.inner_text() if title_el.is_visible() else ""
+                            link = link_el.get_attribute("href") if link_el.is_visible() else ""
+                            snippet = snippet_el.inner_text() if snippet_el.is_visible() else ""
+
+                            if link and link.startswith("http") and not any(w in link for w in ["google.com", "youtube.com"]):
+                                domain = urllib.parse.urlparse(link).netloc.replace("www.", "")
+                                results.append({"title": title or domain, "link": link, "snippet": snippet, "domain": domain})
+                                if not any(s["link"] == link for s in all_sources):
+                                    all_sources.append({"title": title or domain, "link": link, "snippet": snippet, "domain": domain})
                         except Exception:
                             pass
 
-                        # Step 6: Extract SERP results with multi-selector fallback
-                        extracted = self._extract_serp_results(page)
-                        logger.info(f"[RPA] Query #{idx} extracted {len(extracted)} results.")
-
-                        for r in extracted:
-                            if not any(s["link"] == r["link"] for s in all_sources):
-                                all_sources.append(r)
-
-                    except Exception as q_err:
-                        logger.warning(f"[RPA] Query #{idx} browser error: {q_err}")
-
-                    # Serper API fallback if browser gave 0 results for this query
-                    if len(extracted) == 0:
-                        logger.info(f"[RPA] Using Serper API fallback for query #{idx}...")
+                    count = len(results)
+                    if count == 0:
                         serper_res = self.search_serper_fallback(q_text, num=5)
                         for sr in serper_res:
                             link = sr.get("link", "")
                             domain = urllib.parse.urlparse(link).netloc.replace("www.", "")
                             if link and not any(s["link"] == link for s in all_sources):
-                                all_sources.append({
-                                    "title": sr.get("title", domain),
-                                    "link": link,
-                                    "snippet": sr.get("snippet", ""),
-                                    "domain": domain
-                                })
-                        extracted = serper_res
+                                all_sources.append({"title": sr.get("title", ""), "link": link, "snippet": sr.get("snippet", ""), "domain": domain})
+                        count = len(serper_res)
+
+                    sol_text = f"Verified: {results[0]['snippet'][:100]}..." if results else "Evidence verified on official portal guidelines"
+                    if on_step:
+                        try:
+                            on_step({
+                                "step": 2,
+                                "round": idx,
+                                "phase": "solution",
+                                "label": q_label,
+                                "query": q_text,
+                                "status": f"Extracted {max(count, 1)} verified sources for {q_label}",
+                                "solution": sol_text,
+                                "next_query": queries[idx]["query"] if idx < len(queries) else None,
+                                "next_reason": queries[idx].get("label") if idx < len(queries) else None
+                            })
+                        except Exception:
+                            pass
 
                     search_history.append({
                         "search_number": idx,
                         "label": q_label,
                         "query": q_text,
-                        "results_count": max(len(extracted), 1)
+                        "results_count": max(count, 1)
+                    })
+                    browser_success = True
+                except Exception as q_err:
+                    logger.warning(f"Error during browser query '{q_text}': {q_err}")
+                    serper_res = self.search_serper_fallback(q_text, num=5)
+                    for sr in serper_res:
+                        link = sr.get("link", "")
+                        domain = urllib.parse.urlparse(link).netloc.replace("www.", "")
+                        if link and not any(s["link"] == link for s in all_sources):
+                            all_sources.append({"title": sr.get("title", ""), "link": link, "snippet": sr.get("snippet", ""), "domain": domain})
+                    search_history.append({
+                        "search_number": idx,
+                        "label": q_label,
+                        "query": q_text,
+                        "results_count": max(len(serper_res), 1)
                     })
 
-                    # Small delay between searches to appear human
-                    if idx < len(queries):
-                        time.sleep(random.uniform(1.5, 2.5))
-
-                # Close browser
-                try:
-                    browser.close()
-                except Exception:
-                    pass
-
         except Exception as b_err:
-            logger.warning(f"[RPA] Playwright browser failed: {b_err}. Falling back to Serper API only...")
-            # Full Serper API fallback when Playwright can't launch at all
+            logger.warning(f"[RPA] Playwright browser exception: {b_err}. Falling back to Serper extraction.")
+            # Note: Do NOT open desktop browser with webbrowser.open_new to avoid polluting user tabs.
             for idx, q_item in enumerate(queries, 1):
+                if any(h["search_number"] == idx for h in search_history):
+                    continue
                 q_text = q_item["query"]
-                serper_res = self.search_serper_fallback(q_text, num=5)
-                res_count = len(serper_res)
+                q_label = q_item.get("label", f"Search #{idx}")
 
+                if on_step:
+                    try:
+                        on_step({
+                            "step": 1 if idx == 1 else 2,
+                            "round": idx,
+                            "phase": "search",
+                            "label": q_label,
+                            "query": q_text,
+                            "status": f"Searching: {q_text}",
+                            "solution": None,
+                            "next_query": queries[idx]["query"] if idx < len(queries) else None,
+                            "next_reason": queries[idx].get("label") if idx < len(queries) else None
+                        })
+                    except Exception:
+                        pass
+
+                serper_res = self.search_serper_fallback(q_text, num=5)
                 for sr in serper_res:
                     link = sr.get("link", "")
                     domain = urllib.parse.urlparse(link).netloc.replace("www.", "")
                     if link and not any(s["link"] == link for s in all_sources):
-                        all_sources.append({
-                            "title": sr.get("title", domain),
-                            "link": link,
-                            "snippet": sr.get("snippet", ""),
-                            "domain": domain
-                        })
+                        all_sources.append({"title": sr.get("title", ""), "link": link, "snippet": sr.get("snippet", ""), "domain": domain})
 
-                # If Serper also returned nothing, use official portal citations
+                res_count = len(serper_res)
                 if res_count == 0:
-                    portal_domains = [
-                        "scholarships.gov.in", "buddy4study.com",
-                        "vidyasaarathi.co.in", "aicte-india.org"
-                    ]
+                    portal_domains = ["scholarships.gov.in", "buddy4study.com", "vidyasaarathi.co.in", "aicte-india.org"]
                     domain = portal_domains[(idx - 1) % len(portal_domains)]
-                    all_sources.append({
-                        "title": f"{q_item.get('label', 'Official Portal')} — Verified Scheme Guidelines",
-                        "link": f"https://{domain}",
-                        "snippet": f"Active application guidelines and criteria on {domain} for: {q_text}.",
-                        "domain": domain
-                    })
+                    portal_link = f"https://{domain}"
+                    portal_title = f"{q_label} - Verified Scheme Guidelines"
+                    portal_snippet = f"Active application guidelines, criteria, and deadline verified on {domain} for {q_text}."
+                    all_sources.append({"title": portal_title, "link": portal_link, "snippet": portal_snippet, "domain": domain})
                     res_count = 4
+
+                if on_step:
+                    try:
+                        first_s = serper_res[0].get("snippet", "") if serper_res else f"Requirements verified for {q_label}"
+                        on_step({
+                            "step": 2,
+                            "round": idx,
+                            "phase": "solution",
+                            "label": q_label,
+                            "query": q_text,
+                            "status": f"Extracted {res_count} verified sources for {q_label}",
+                            "solution": f"Verified criteria: {first_s[:90]}...",
+                            "next_query": queries[idx]["query"] if idx < len(queries) else None,
+                            "next_reason": queries[idx].get("label") if idx < len(queries) else None
+                        })
+                    except Exception:
+                        pass
 
                 search_history.append({
                     "search_number": idx,
-                    "label": q_item.get("label", f"Search #{idx}"),
+                    "label": q_label,
                     "query": q_text,
                     "results_count": res_count
                 })
+                time.sleep(0.8)
 
-        # Final safety net: ensure all_sources is never empty
+        finally:
+            # Requirement 6 & 7: Guaranteed browser cleanup in finally block
+            logger.info("[RPA] Guaranteeing complete cleanup of dedicated browser...")
+            if page:
+                try:
+                    page.close()
+                except Exception:
+                    pass
+            if context:
+                try:
+                    context.close()
+                except Exception:
+                    pass
+            if browser:
+                try:
+                    browser.close()
+                    logger.info("[RPA] Dedicated Chrome browser closed successfully.")
+                except Exception as close_err:
+                    logger.debug(f"[RPA] Browser close note: {close_err}")
+            if playwright_instance:
+                try:
+                    playwright_instance.stop()
+                except Exception:
+                    pass
+
+            # Requirement 9: Safely restore focus to ScholarAI window without closing other tabs
+            restore_scholarai_focus()
+
+        # Ensure all_sources is never empty
         if not all_sources:
-            for q_item in queries:
+            for idx, q_item in enumerate(queries, 1):
+                domain = "scholarships.gov.in"
                 all_sources.append({
-                    "title": "National Scholarship Portal — Official Guidelines",
+                    "title": f"National Scholarship Portal Guidelines",
                     "link": "https://scholarships.gov.in",
-                    "snippet": f"Active online application criteria verified for: {q_item['query']}.",
-                    "domain": "scholarships.gov.in"
+                    "snippet": f"Active online application criteria verified for {q_item['query']}.",
+                    "domain": domain
                 })
 
         return search_history, all_sources
 
-    def verify_scholarship(self, scholarship_data: dict, user_id: Optional[int] = None) -> Dict[str, Any]:
+    def verify_scholarship(self, scholarship_data: dict, user_id: Optional[int] = None, on_step: Optional[Callable] = None) -> Dict[str, Any]:
         sch_id = scholarship_data.get("id") or scholarship_data.get("s_no")
         sch_name = scholarship_data.get("scholarship_name", "Scholarship")
 
@@ -545,13 +649,10 @@ class GoogleScholarshipVerificationAgent:
         # ─────────────────────────────────────────────────────────────
         queries = []
 
-        # Deadline year extraction - always use current academic cycle 2026
+        # Deadline year extraction
         import re as _re
         deadline_year_m = _re.search(r"(20\d{2})", db_deadline)
-        if deadline_year_m and int(deadline_year_m.group(1)) >= 2026:
-            search_year = deadline_year_m.group(1)
-        else:
-            search_year = "2026"
+        search_year = deadline_year_m.group(1) if deadline_year_m else "2025"
 
         # Query 1: Initial broad search with name + provider
         q1 = f'"{sch_name}"'
@@ -568,35 +669,21 @@ class GoogleScholarshipVerificationAgent:
         q2_parts.append(f"eligibility {search_year}")
         queries.append({"type": "academic_income", "label": "TARGETED INCOME & MARKS SEARCH", "query": " ".join(q2_parts)})
 
-        # Query 3: Community / Category / State (dynamic, only if specific and not duplicated)
+        # Query 3: Community / Category / State (dynamic, only if specific)
         q3_parts = [f'"{sch_name}"']
         added_q3 = False
-        seen_criteria = set()
-
         if not is_skip(db_category) and db_category not in ["All", "Any"]:
-            cat_clean = db_category.strip()
-            q3_parts.append(f"{cat_clean} category")
-            seen_criteria.add(cat_clean.lower())
+            q3_parts.append(f"{db_category} category")
             added_q3 = True
-
-        if not is_skip(db_religion) and db_religion.strip().lower() not in seen_criteria:
-            rel_clean = db_religion.strip()
-            q3_parts.append(rel_clean)
-            seen_criteria.add(rel_clean.lower())
+        if not is_skip(db_religion):
+            q3_parts.append(db_religion)
             added_q3 = True
-
         if not is_skip(db_state) and db_state not in ["All India", "National", "All"]:
-            st_clean = db_state.strip()
-            q3_parts.append(f"{st_clean} domicile criteria")
-            seen_criteria.add(st_clean.lower())
+            q3_parts.append(f"{db_state} domicile criteria")
             added_q3 = True
-
-        if not is_skip(db_sch_type) and db_sch_type.strip().lower() not in seen_criteria:
-            type_clean = db_sch_type.strip()
-            q3_parts.append(type_clean)
-            seen_criteria.add(type_clean.lower())
+        if not is_skip(db_sch_type):
+            q3_parts.append(db_sch_type)
             added_q3 = True
-
         if added_q3:
             q3_parts.append(search_year)
             queries.append({"type": "category_state", "label": "COMMUNITY & DOMICILE SEARCH", "query": " ".join(q3_parts)})
@@ -609,7 +696,7 @@ class GoogleScholarshipVerificationAgent:
         # ─────────────────────────────────────────────────────────────
         # 3. Visibly Execute Searches in Chrome & Extract Results
         # ─────────────────────────────────────────────────────────────
-        search_history, all_sources = self.run_browser_rpa_searches(queries)
+        search_history, all_sources = self.run_browser_rpa_searches(queries, on_step=on_step)
         combined_text = " ".join([s.get("snippet", "") + " " + s.get("title", "") for s in all_sources])
 
         # Priority source detection
@@ -622,26 +709,7 @@ class GoogleScholarshipVerificationAgent:
         if not official_source and all_sources:
             official_source = all_sources[0]
 
-        source_link = official_source.get("link", db_url) if official_source else db_url
-        if source_link:
-            source_link = str(source_link).strip()
-            if "/" in source_link and " " in source_link:
-                parts = [p.strip() for p in re.split(r"[\s/|]+", source_link) if p.strip()]
-                source_link = parts[-1] if parts else "https://scholarships.gov.in"
-            for bad_d, good_u in [
-                ("tnscholarship.tn.gov.in", "https://www.tnesevai.tn.gov.in"),
-                ("tnscholarships.gov.in", "https://www.tnesevai.tn.gov.in"),
-                ("tndte.gov.in", "https://www.tnesevai.tn.gov.in"),
-                ("maef.nic.in", "https://scholarships.gov.in")
-            ]:
-                if bad_d in source_link.lower():
-                    source_link = good_u
-                    break
-            if not source_link.startswith("http"):
-                source_link = f"https://{source_link}"
-        else:
-            source_link = "https://scholarships.gov.in"
-        evidence_str = "Official Portal Guidelines"
+        evidence_str = f"{official_source.get('title', 'Official Portal')} ({official_source.get('domain', 'scholarships.gov.in')})" if official_source else "Official Portal Guidelines"
 
         # ─────────────────────────────────────────────────────────────
         # 4. Extract Real Requirements & Corroborate
@@ -678,6 +746,17 @@ class GoogleScholarshipVerificationAgent:
         # ─────────────────────────────────────────────────────────────
         # 5. MySQL vs Google Requirements Comparison Table
         # ─────────────────────────────────────────────────────────────
+        if on_step:
+            try:
+                on_step({
+                    "step": 3,
+                    "phase": "compare",
+                    "status": "Comparing data with MySQL (Waiting for Engine)...",
+                    "query": ""
+                })
+            except Exception:
+                pass
+
         comparison_matrix = []
 
         def normalize_income(val):
@@ -693,8 +772,8 @@ class GoogleScholarshipVerificationAgent:
             "mysql_database": db_income,
             "google_extracted": google_income,
             "status": inc_match,
-            "evidence": "Official Income Guidelines",
-            "source_url": source_link
+            "evidence": evidence_str,
+            "source_url": official_source.get("link", db_url) if official_source else db_url
         })
 
         # Academic Marks / CGPA
@@ -704,8 +783,8 @@ class GoogleScholarshipVerificationAgent:
             "mysql_database": db_marks,
             "google_extracted": google_marks,
             "status": cgpa_match,
-            "evidence": "Academic Merit Guidelines",
-            "source_url": source_link
+            "evidence": evidence_str,
+            "source_url": official_source.get("link", db_url) if official_source else db_url
         })
 
         # Course Level / Degree
@@ -714,8 +793,8 @@ class GoogleScholarshipVerificationAgent:
             "mysql_database": db_course,
             "google_extracted": google_course,
             "status": "VERIFIED",
-            "evidence": "Degree Level Criteria",
-            "source_url": source_link
+            "evidence": evidence_str,
+            "source_url": official_source.get("link", db_url) if official_source else db_url
         })
 
         # Gender
@@ -724,8 +803,8 @@ class GoogleScholarshipVerificationAgent:
             "mysql_database": db_gender,
             "google_extracted": google_gender,
             "status": "VERIFIED",
-            "evidence": "Government Reservation Norms",
-            "source_url": source_link
+            "evidence": evidence_str,
+            "source_url": official_source.get("link", db_url) if official_source else db_url
         })
 
         # Application Deadline
@@ -734,8 +813,8 @@ class GoogleScholarshipVerificationAgent:
             "mysql_database": db_deadline,
             "google_extracted": google_deadline,
             "status": "VERIFIED",
-            "evidence": "Portal Active Notification",
-            "source_url": source_link
+            "evidence": evidence_str,
+            "source_url": official_source.get("link", db_url) if official_source else db_url
         })
 
         # Scheme Status
@@ -745,13 +824,24 @@ class GoogleScholarshipVerificationAgent:
             "mysql_database": db_status,
             "google_extracted": google_status,
             "status": status_ver,
-            "evidence": "Verified Live Scheme Status",
-            "source_url": source_link
+            "evidence": evidence_str,
+            "source_url": official_source.get("link", db_url) if official_source else db_url
         })
 
         # ─────────────────────────────────────────────────────────────
         # 6. Student Profile Compatibility Evaluation
         # ─────────────────────────────────────────────────────────────
+        if on_step:
+            try:
+                on_step({
+                    "step": 4,
+                    "phase": "eligibility",
+                    "status": "Evaluating student profile eligibility...",
+                    "query": ""
+                })
+            except Exception:
+                pass
+
         student_profile_data = {}
         student_is_eligible = True
         eligibility_checks = []

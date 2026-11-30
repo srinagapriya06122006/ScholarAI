@@ -1,6 +1,6 @@
 import pymysql
 
-conn = pymysql.connect(host='127.0.0.1', user='root', password='Vani@#2005', database='scholarship_db')
+conn = pymysql.connect(host='127.0.0.1', user='root', password='Sri@2006', database='scholarship_dbb')
 cursor = conn.cursor()
 
 # Document requirements mapping

@@ -4,8 +4,8 @@ import pymysql
 connection = pymysql.connect(
     host="127.0.0.1",
     user="root",
-    password="Vani@#2005",
-    database="scholarship_db"
+    password="Sri@2006",
+    database="scholarship_dbb"
 )
 try:
     with connection.cursor() as cursor:

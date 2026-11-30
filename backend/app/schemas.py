@@ -16,9 +16,17 @@ class UserResponse(BaseModel):
     fullName: str
     email: EmailStr
     role: Optional[str] = "student"
+    is_email_verified: Optional[bool] = False
 
     class Config:
         from_attributes = True
+
+class SendOTPRequest(BaseModel):
+    email: Optional[EmailStr] = None
+
+class VerifyOTPRequest(BaseModel):
+    email: EmailStr
+    otp: str = Field(..., min_length=6, max_length=6)
 
 class AdminStatusUpdate(BaseModel):
     status: str
